@@ -1,6 +1,6 @@
 """Restore deferral (worker.Scheduler.maybe_restore / admit_reason): a request the admission would hold even with its restored prefix
 counted gets no background restore, so no checkpoint is held in the engine while it waits for room. The check is not consumed (it
-is made again after ADMIT_RECHECK) and nothing but the q27:restore_deferred_total{reason} counter is recorded. With the fake engine
+is made again after RESTORE_DEFER_RECHECK) and nothing but the q27:restore_deferred_total{reason} counter is recorded. With the fake engine
 of test_restore.py. No GPU."""
 
 import pathlib
@@ -54,7 +54,7 @@ def test_once_room_appears_the_restore_starts(monkeypatch):
     eng, s, a, run = busy(free=100)
     s.admit_waiting()
     eng.cache_stats = lambda: pool(10_000)
-    clk.t += worker.ADMIT_RECHECK
+    clk.t += worker.RESTORE_DEFER_RECHECK
     s.admit_waiting()
     assert eng.begin_calls == [7] and a.restoring is not None and a.restore_outcome == "started"
     assert s.m['q27:restore_decisions_total{tier="ram",outcome="started"}'] == 1
@@ -98,10 +98,10 @@ def test_a_deferred_request_is_checked_again_only_after_adimit_recheck(monkeypat
     for _ in range(200):  # the same instant: the scheduler loop runs many times
         s.admit_waiting()
     assert len(eng.match_calls) == checks  # no spill_match (and no cache_stats from the restore check) in between
-    clk.t += worker.ADMIT_RECHECK / 2
+    clk.t += worker.RESTORE_DEFER_RECHECK / 2
     s.admit_waiting()
     assert len(eng.match_calls) == checks
-    clk.t += worker.ADMIT_RECHECK / 2
+    clk.t += worker.RESTORE_DEFER_RECHECK / 2
     s.admit_waiting()
     assert len(eng.match_calls) == checks + 1  # checked again once the interval is over
     assert s.m['q27:restore_deferred_total{reason="kv"}'] == 1  # still one stay, one reason
@@ -114,7 +114,7 @@ def test_the_reason_changing_is_counted_again(monkeypatch):
     s.admit_kv = False
     s.min_tps = 50.0
     s.rates = {1: (100, 1.0), 2: (100, 10.0)}  # now only the speed rule holds it
-    clk.t += worker.ADMIT_RECHECK
+    clk.t += worker.RESTORE_DEFER_RECHECK
     s.admit_waiting()
     assert s.m['q27:restore_deferred_total{reason="kv"}'] == 1 and s.m['q27:restore_deferred_total{reason="speed"}'] == 1
 
@@ -139,13 +139,13 @@ def test_a_joined_request_is_not_joined_while_it_would_be_held(monkeypatch):
     eng.cache_stats = lambda: pool(100)  # the pool fills up while it loads
     b = seq("b", n=20_000)
     s.waiting.append(b)
-    clk.t += worker.ADMIT_RECHECK
+    clk.t += worker.RESTORE_DEFER_RECHECK
     s.admit_waiting()
     assert b.restoring is None and b not in s.alive and eng.begin_calls == [7]
     assert s.m['q27:restore_deferred_total{reason="kv"}'] == 1
     # the room is back while a's load is still going: b joins it (no second restore of the entry)
     eng.cache_stats = lambda: pool(10**6)
-    clk.t += worker.ADMIT_RECHECK
+    clk.t += worker.RESTORE_DEFER_RECHECK
     s.admit_waiting()
     assert eng.begin_calls == [7] and b.restoring is not None and s.m['q27:restore_decisions_total{tier="ram",outcome="joined"}'] == 1
     assert s.m['q27:restore_deferred_total{reason="kv"}'] == 1

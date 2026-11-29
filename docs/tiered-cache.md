@@ -632,7 +632,7 @@ int q27_spill_set_ssd_gate(void* m, int on, int64_t min_tokens, double watermark
 **載回的時機（`SPILL_ASYNC_PROMOTE=1`）。** 背景載回開始時，載入的 checkpoint 就由引擎保留給這個請求（不可逐出），直到它的 `prefix_begin`。
 所以排程器只在准入會放行這個請求**即使載回的頁已經算進去**時才開始載回（`Scheduler.admit_reason(s, cached=pos)`，與 `admit()` 同一套判斷，但沒有副作用）。
 若准入仍會擋下（KV 池放不下它的剩餘 prompt，或一個新請求會讓每個請求低於 `MIN_SEQ_TPS`），請求照常排隊、不開始載回，也不消耗這次的檢查；
-之後每隔 `ADMIT_RECHECK` 秒（每個請求）才再檢查一次，直到准入放行。這時候仍有 `no_kv_room`：那是載回本身所需的頁（`kv_room` 加上 `extra`）。
+之後每隔 `RESTORE_DEFER_RECHECK` 秒（每個請求）才再檢查一次，直到准入放行。這時候仍有 `no_kv_room`：那是載回本身所需的頁（`kv_room` 加上 `extra`）。
 `q27:restore_deferred_total{reason}`（`kv`／`speed`）計數這種延後：同一個請求在同一個原因下只計一次（原因改變時再計）。
 延後不改變排隊順序，也不加事件或其他指標。已知的縫隙：一個正在載回的 entry，之後才來的請求若被准入擋下，不會先加入它（准入放行時，若載入還在進行才加入；已完成則另起一次載回，與原本的行為相同，見 `worker.py` 的 `maybe_restore`）；
 載入途中准入放行的其他請求仍可能把頁用掉，此時 `restored_lost` 會記下來（它衡量剩下的遺失）。

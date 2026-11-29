@@ -29,7 +29,7 @@ requests behind it are admitted and the engine goes on. Each loop iteration poll
 request admissible, and its prefix_begin hits the restored checkpoint. A restore is started only when loading is clearly
 faster than computing the prompt again (RESTORE_MARGIN), and only when the admission would let the request in with the
 restored prefix counted (admit_reason): a checkpoint is not held in the engine while the request still waits for room (the
-request stays queued without a restore, counted as restore_deferred_total, and is checked again after ADMIT_RECHECK). After
+request stays queued without a restore, counted as restore_deferred_total, and is checked again after RESTORE_DEFER_RECHECK). After
 RESTORE_TIMEOUT_S the request stops waiting. A checkpoint restored for a request that still lost it before its prefix_begin
 (the pool filled up meanwhile: the prefix_begin recomputed it) is counted as restored_lost, with the tokens it wasted.
 
@@ -60,6 +60,8 @@ AGENT_STATS = max(16, int(os.environ.get("AGENT_STATS", "1024") or 1024))  # age
 CLIENT_STATS = 256    # clients (machines) the per-client counters keep (the least recently seen go first)
 PAGE = 64  # tokens of a KV page (kernels.h kPageTokens)
 ADMIT_RECHECK = 0.05  # s between checks of a request kept waiting by the admission
+RESTORE_DEFER_RECHECK = 0.25  # s between the restore checks of a deferred request (each is a spill_match over the whole prompt: a restore takes
+                              # ~0.1-0.5 s, so a coarser check costs the request nothing, and the engine loop is not kept busy by it)
 ACTIVE_WINDOW_S = 1.5  # s after a PREFILL sequence last ran a chunk that the stats UI still shows it as active (a decoding one is always active)
 RATE_WINDOW = 10.0    # s of decoding the measured tok/s per request averages over
 SHARE_MIN = 128      # tokens a sibling's prefix must reach past what the cache holds for a newcomer to wait for it
@@ -260,7 +262,7 @@ class Seq:
         self.restoring = None    # the restore record this request waits for (Scheduler.maybe_restore), or None
         self.restore_checked = False  # spill_match asked for this stay in the queue
         self.restore_id = None   # the spilled entry whose restore it waited for (engine.spill_release after begin)
-        self.restore_defer_until = 0.0  # maybe_restore: no re-check of a deferred request before this time (ADMIT_RECHECK)
+        self.restore_defer_until = 0.0  # maybe_restore: no re-check of a deferred request before this time (RESTORE_DEFER_RECHECK)
         self.restore_defer_reason = None  # why it was deferred last (restore_deferred_total counts a stay once per reason)
         self.restore_pos = 0     # tokens of its prompt that entry covers (their pages are counted in its need, not as room)
         self.trace_src = None    # where its async restore loaded from ("ram" / "ssd"; the request trace)
@@ -948,7 +950,7 @@ class Scheduler:
         if s.restore_checked:
             return False
         now = time.time()
-        if now < s.restore_defer_until:  # (deferred a moment ago: not asked again before ADMIT_RECHECK)
+        if now < s.restore_defer_until:  # (deferred a moment ago: not asked again before RESTORE_DEFER_RECHECK)
             return False
         s.restore_checked = True
         tier = "none"  # (the counters: where the matched entry is, once known)
@@ -963,7 +965,7 @@ class Scheduler:
             why = self.admit_reason(s, cached=m["pos"])
             if why is not None:
                 s.restore_checked = False
-                s.restore_defer_until = now + ADMIT_RECHECK
+                s.restore_defer_until = now + RESTORE_DEFER_RECHECK
                 if s.restore_defer_reason != why:
                     s.restore_defer_reason = why
                     self.m[f'q27:restore_deferred_total{{reason="{why}"}}'] += 1
