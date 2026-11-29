@@ -151,8 +151,8 @@ def test_summarize_counts_shares_medians_top_agents_and_examples():
     z = zh.summarize(recs, window_start=0)
     assert z["requests"] == 6 and z["zero_hit"] == 5 and z["long"] == 6 and z["zero_hit_share"] == 5 / 6
     got = {r: z["reasons"][r]["count"] for r in zh.REASONS}
-    assert got == {"restore_declined": 0, "window_start": 1, "evicted_or_missed": 1, "diverged_early": 1, "first_seen": 1,
-                   "agent_returned_after_gap": 1, "other": 0}
+    assert got == {"restore_lost": 0, "restore_declined": 0, "window_start": 1, "evicted_or_missed": 1, "diverged_early": 1,
+                   "first_seen": 1, "agent_returned_after_gap": 1, "other": 0}
     assert z["reasons"]["evicted_or_missed"]["median_prompt"] == 6000
     assert z["reasons"]["evicted_or_missed"]["agents"] == [("a", 1)]
     ev = z["examples"]["evicted_or_missed"]
@@ -316,7 +316,6 @@ def test_no_match_or_no_tier_or_a_success_is_not_restore_declined():
     # (each with its own prompt, so that none of them is a shared-prefix case)
     assert c.feed(rec(1000, "z", ids(201, 5000), restore="no_match", tier="ssd", pos=6000))["reason"] == "first_seen"
     assert c.feed(rec(1001, "y", ids(202, 5000), restore="not_worth_loading", tier=None))["reason"] == "first_seen"  # no tier
-    assert c.feed(rec(1002, "x", ids(203, 5000), restore="restored", tier="ssd", pos=6000))["reason"] == "first_seen"          # used
     assert c.feed(rec(1003, "w", ids(204, 5000), restore="started", tier="ssd", pos=6000))["reason"] == "first_seen"           # in progress
     assert c.feed(rec(1004, "v", ids(205, 5000), restore="not_checked", tier="none"))["reason"] == "first_seen"
 
@@ -336,7 +335,7 @@ def test_the_offline_summary_counts_and_examples_restore_declined():
     ex = z["examples"]["restore_declined"]
     assert [(x["agent"], x["restore_tier"], x["restore"]) for x in ex] == [("a", "ssd", "not_worth_loading"),
                                                                        ("b", "ram", "no_kv_room")]
-    assert list(z["reasons"])[0] == "restore_declined"
+    assert list(z["reasons"])[:2] == ["restore_lost", "restore_declined"]
 
 
 def test_trace_summary_renders_the_restore_declined_line(tmp_path, capsys):
@@ -375,3 +374,52 @@ def test_an_unknown_match_length_is_not_restore_declined():
     c = zh.Classifier(window_start=0)
     assert c.feed(rec(1000, "a", E, restore="not_worth_loading", tier="ssd", pos=None))["reason"] == "first_seen"
     assert c.feed(rec(1001, "b", ids(207, 5000), restore="not_worth_loading", tier="ssd", pos=True))["reason"] == "first_seen"
+
+
+# ------------------------------------------------------------------ restore_lost: the engine loaded the checkpoint, the request lost it
+
+INCIDENT_POS = 84721  # the owner's trace: ch1_story04_t1 (prompt 84,767 tokens), its restored checkpoint
+
+
+def test_the_incident_is_restore_lost_and_is_evaluated_first():
+    c = zh.Classifier(window_start=0)
+    r = rec(1000, "ch1_story04", ids(301, 84767), cached=0, restore="restored", tier="ram", pos=INCIDENT_POS)
+    assert c.feed(r)["reason"] == "restore_lost"
+    # the same request is declined (not a restore_lost) when the engine did not load the entry
+    d = rec(1001, "ch1_story04", ids(302, 84767), cached=0, restore="no_kv_room", tier="ram", pos=INCIDENT_POS)
+    assert c.feed(d)["reason"] == "restore_declined"
+
+
+def test_lost_boundary_is_pos_minus_64_not_lost_and_pos_minus_65_lost():
+    assert zh.lost(_r(cached=INCIDENT_POS - 64)) is False      # used all but a page: not lost
+    assert zh.lost(_r(cached=INCIDENT_POS - 65)) is True       # more than a page missing: lost
+    assert zh.lost(_r(cached=INCIDENT_POS)) is False           # fully used
+    assert zh.lost(_r(cached=0)) is True                       # the incident
+
+
+def test_restored_and_fully_used_no_restore_and_short_matches_are_not_lost():
+    assert zh.lost(_r(restore="restored", tier="ssd", pos=4095, cached=0)) is False    # below THRESHOLD
+    assert zh.lost(_r(restore="restored", tier="ssd", pos=4096, cached=0)) is True     # at THRESHOLD: lost
+    assert zh.lost(_r(restore="restored", tier=None, pos=INCIDENT_POS, cached=0)) is False  # no tier
+    assert zh.lost(_r(restore="restored", tier="ram", pos=None, cached=0)) is False    # unknown match length
+    assert zh.lost(_r(restore="restored", tier="ram", pos=INCIDENT_POS, cached=None)) is False  # unknown cached
+    assert zh.lost(_r(restore="failed", tier="ram", pos=INCIDENT_POS, cached=0)) is False   # a failed restore is not lost
+    assert zh.lost(_r(restore=None, tier=None, pos=None, cached=0)) is False           # no restore at all
+    assert zh.lost(_r(restore="sync_restored", tier="ram", pos=INCIDENT_POS, cached=INCIDENT_POS)) is False
+
+
+def _r(restore="restored", tier="ram", pos=INCIDENT_POS, cached=0):
+    return {"restore": restore, "restore_tier": tier, "restore_pos": pos, "cached": cached}
+
+
+def test_restore_lost_has_no_gap_rule_and_is_not_savable_or_declined():
+    assert "restore_lost" in zh.REASONS and zh.REASONS[0] == "restore_lost"
+    assert "restore_lost" not in zh.SAVABLE and "restore_lost" not in zh.DECLINED and "restored" not in zh.DECLINED
+
+
+def test_the_offline_summary_counts_restore_lost_separately():
+    recs = [rec(1000, "a", A, cached=0, restore="restored", tier="ram", pos=INCIDENT_POS),
+            rec(1100, "a", B, cached=0, restore="not_worth_loading", tier="ssd", pos=6000)]
+    z = zh.summarize(recs, window_start=0)
+    assert z["reasons"]["restore_lost"]["count"] == 1 and z["reasons"]["restore_declined"]["count"] == 1
+    assert z["reasons"]["restore_lost"]["restore"] == {"ram restored": 1}

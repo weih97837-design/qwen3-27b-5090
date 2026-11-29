@@ -876,6 +876,7 @@ function drawTrace() {
 }
 // Zero-hit requests (GET /admin/zero_hits, the live view: prompt >= 4096 token with cached = 0, by reason; hidden when it is off)
 const ZH = [
+  ["restore_lost", "載回後遺失", "載回後遺失：存檔已載回 GPU，但請求開始前被擠掉，只好重算（KV 池太滿，請求等太久）"],
   ["restore_declined", "找到存檔沒載入", "找到存檔但沒載入：引擎在 RAM／SSD 找到符合的存檔（>= 4096 token），卻判定不值得載入或沒空間（看還原結果）"],
   ["first_seen", "全新", "全新：agent 在窗口內首次出現，且第一個區塊的雜湊從未出現"],
   ["agent_returned_after_gap", "回頭的 agent", "回頭的 agent：距上次請求超過 600 秒（每日或隔夜才回來的 agent）"],
@@ -987,7 +988,8 @@ function tierCol(title, used, cap, note) {
 const RESTORE_ZH = { matched: "找到可用 entry", started: "開始背景載回", joined: "共用進行中的載回", not_worth_loading: "不值得載回（重算較快）",
   no_kv_room: "KV 池放不下", spill_room_refused: "引擎拒絕：KV 空間不足", skipped_busy: "略過：正在載回／忙碌", chunk_missing: "chunk 檔遺失（已丟棄）",
   damaged: "損毀（已丟棄）", begin_refused: "引擎拒絕（其他）", lookup_failed: "查詢失敗", restored: "載回完成", failed: "載回失敗",
-  timed_out: "等待逾時", sync_restored: "同步載回（prefix_begin）", no_match: "沒有可用 entry", not_checked: "未檢查（排隊時沒看）" };
+  timed_out: "等待逾時", sync_restored: "同步載回（prefix_begin）", no_match: "沒有可用 entry", not_checked: "未檢查（排隊時沒看）",
+  restored_lost: "載回後遺失（存檔在請求開始前被擠掉）" };
 let restoreOpen = false;
 // The prefill speed the restore decisions use (worker.py prefill_speed: clamped); the raw measurement is shown when it differs by > 20%.
 function prefillLine(used, raw) {
@@ -1009,6 +1011,8 @@ function restoreTable(rd, ssdOff) {
     ...Object.entries(rd.not_worth || {}).filter(([t]) => tiers.includes(t)).map(([t, w]) => el("div", { class: "muted", style: "margin-top:4px;overflow-wrap:anywhere" },
       `${t.toUpperCase()} 不值得載回 ${n(w.n)} 次：合計 ${fmtGiB(w.bytes)}，估計載入 ${fmtS(w.load_s)}、重算 ${fmtS(w.recompute_s)}` +
       (w.last ? `；最近一次 ${n(w.last.tokens)} tok、${fmtGiB(w.last.bytes)}、載入 ${fmtS(w.last.load_s)} 對重算 ${fmtS(w.last.recompute_s)}（頻寬 ${(w.last.bandwidth / 1e9).toFixed(1)} GB/s）` : ""))),
+    ...(tot("restored_lost") && rd.lost_tokens != null ? [el("div", { class: "muted", style: "margin-top:4px" },
+      `載回後遺失 ${n(tot("restored_lost"))} 次，共 ${n(rd.lost_tokens)} token 白載回、改為重算`)] : []),
     ...(rd.prefill_tps == null ? [] : [el("div", { class: "muted", style: "margin-top:4px" }, prefillLine(rd.prefill_tps, rd.prefill_tps_raw))]));
   d.open = restoreOpen;
   d.addEventListener("toggle", () => { restoreOpen = d.open; });

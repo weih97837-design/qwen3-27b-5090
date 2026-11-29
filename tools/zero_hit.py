@@ -5,6 +5,9 @@ Shared by tools/trace_summary.py (offline: the req events of a trace, in time or
 every request that began, with its first block hashes, when it finishes). Stdlib only, no engine.
 
 Each zero-hit request gets exactly one reason, evaluated in this order:
+  restore_lost              the engine loaded a spilled (RAM or SSD) checkpoint covering >= THRESHOLD tokens of this prompt (restore
+                            "restored"), and the request still began without it (cached < restore_pos - LOST_SLACK): the checkpoint was
+                            evicted while the request waited for admission. Evaluated first: it is the most actionable case
   restore_declined          the engine found a spilled (RAM or SSD) entry covering >= THRESHOLD tokens of this prompt and did not use
                             it: the restore outcome is one of DECLINED (not_worth_loading, no_kv_room, ...). A match shorter than
                             THRESHOLD (a tiny one the engine rightly declined) or an unknown match length is not this reason. The
@@ -50,11 +53,13 @@ RING = 200                       # zero-hit requests kept by the live view
 EXAMPLES = 10                    # examples per reason in the offline summary
 TOP_AGENTS = 10                  # agents in the live agents_top
 # Restore outcomes (frontend/worker.py RESTORE_OUTCOMES) that mean "the entry was found and not used". Not here: no_match / not_checked
-# (no entry), matched / started / joined (still in progress when the request began), restored / sync_restored (used: cached > 0).
+# (no entry), matched / started / joined (still in progress when the request began), restored (used, or lost: restore_lost),
+# sync_restored (used), restored_lost (the begin-time counter: the request keeps "restored").
 DECLINED = frozenset(("not_worth_loading", "no_kv_room", "spill_room_refused", "skipped_busy", "chunk_missing", "damaged",
                       "begin_refused", "lookup_failed", "failed", "timed_out"))
 TIERS = ("ram", "ssd")
-REASONS = ("restore_declined", "first_seen", "agent_returned_after_gap", "diverged_early", "evicted_or_missed", "other", "window_start")
+LOST_SLACK = 64                  # tokens: a restored checkpoint used all but this much (less than a page) is not lost (PAGE of worker.py)
+REASONS = ("restore_lost", "restore_declined", "first_seen", "agent_returned_after_gap", "diverged_early", "evicted_or_missed", "other", "window_start")
 CHAIN_BLOCKS = 1024              # the chain kept per request (request_trace.CHAIN_BLOCKS: 262,144 tokens)
 FULL_CAP = 512                   # live: the requests with a full chain kept for the shared-depth search (about 3 KB each)
 OFFLINE_FULL_CAP = 2048          # trace_summary: the same, over a whole trace
@@ -105,6 +110,15 @@ def common_blocks(a, b):
         else:
             hi = mid - 1
     return lo
+
+
+def lost(rec):
+    """True when a checkpoint the engine restored for this request (restore "restored", tier ram or ssd, covering >= THRESHOLD tokens:
+    restore_pos) was not used by its prefix_begin: cached < restore_pos - LOST_SLACK (restore_pos and cached must be known)."""
+    pos, cached = rec.get("restore_pos"), rec.get("cached")
+    return (rec.get("restore_tier") in TIERS and rec.get("restore") == "restored"
+            and isinstance(pos, int) and not isinstance(pos, bool) and pos >= THRESHOLD
+            and isinstance(cached, int) and not isinstance(cached, bool) and cached < pos - LOST_SLACK)
 
 
 def declined(rec):
@@ -216,6 +230,8 @@ class Classifier:
     def _classify(self, rec):
         ts, ag, h0, h15 = rec["ts"], rec["agent"], rec["h0"], rec["h15"]
         prev = self.last.get(ag)
+        if lost(rec):  # (the engine loaded it and the request still lost it before its begin: the most actionable reason)
+            return _row("restore_lost", None if prev is None else max(0.0, ts - prev))
         if declined(rec):  # (the engine's own evidence first: it found the entry and did not load it)
             return _row("restore_declined", None if prev is None else max(0.0, ts - prev))
         if prev is None and (h0 is None or not self.h0.get(h0)):
