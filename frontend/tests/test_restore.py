@@ -746,16 +746,16 @@ def test_running_cur_is_not_reset_for_a_restore():
 
 # ---- speeds from the engine's pure timings (learn_speeds): counters, not wall time; small deltas wait; restarts re-baseline
 
-def test_learn_speeds_waits_for_64_mib_and_restarts_rebaseline():
+def test_learn_speeds_waits_for_512_mib_and_restarts_rebaseline():
     eng = Eng(match=ram_match(), begin=1)
     s = sched(eng)
     mib = 1 << 20
     eng.counters = {"ssd_read_bytes": 32 * mib, "ssd_read_ns": int(1e6)}
     s.learn_speeds()
-    assert s.restore_bw == {}  # under 64 MiB: nothing learned yet
+    assert s.restore_bw == {}  # under 512 MiB: nothing learned yet
     eng.counters = {"ssd_read_bytes": 48 * mib, "ssd_read_ns": int(2e6)}
     s.learn_speeds()
-    assert s.restore_bw == {}  # still under 64 MiB since the baseline: the small reads keep accumulating
+    assert s.restore_bw == {}  # still under 512 MiB since the baseline: the small reads keep accumulating
     total = 48 * mib + 2 * GB
     eng.counters = {"ssd_read_bytes": total, "ssd_read_ns": int(1e9)}
     s.learn_speeds()

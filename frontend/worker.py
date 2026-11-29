@@ -73,7 +73,7 @@ RESTORE_OVERHEAD_S = 0.05  # fixed cost of a restore: thread start, slot and pag
 RESTORE_BW_RAM_PINNED, RESTORE_BW_RAM_PAGEABLE, RESTORE_BW_SSD = 40e9, 12e9, 3e9
 RESTORE_BW_CLAMP = (0.25, 4.0)  # a measurement counts within these multiples of the default (a stalled loop must not lock restores out)
 RESTORE_BW_SMOOTH = 0.3         # weight of a new measurement
-RESTORE_BW_MIN_SAMPLE = 64 << 20  # bytes a counter must have moved since the last measurement before it teaches a speed
+RESTORE_BW_MIN_SAMPLE = 512 << 20  # bytes a counter must have moved since the last measurement before it teaches a speed
 # Prompt tokens/s until a prefill chunk was measured: docs/architecture.md measures 11,295 tok/s at 19K and 5,875 tok/s at
 # 194K context; this is in between and leans toward loading.
 PREFILL_TPS_DEFAULT = 8000.0

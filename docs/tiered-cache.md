@@ -639,7 +639,7 @@ int q27_spill_set_ssd_gate(void* m, int on, int64_t min_tokens, double watermark
 - **`ssd_read_gbps`**（「SSD 讀取速度」）＝ 讀檔位元組數 ÷ 讀檔的純時間（GB/s，10⁹ bytes）。時間只含讀檔（`DiskRead` 的 `ns`，成功的讀取才計），不含排程器等待、也不含 GPU 複製；位元組數是 entry 的 KV＋state（與還原的 `bytes` 相同，檔頭不計）。引擎的 `spill_stats` 第 49、50 個值（`ssd_read_ns`、`ssd_read_bytes`）是累計值。
 - **`h2d_gbps`**（「GPU 複製速度」）＝ 非同步載回（`SPILL_ASYNC_PROMOTE=1`）的 host → device 複製時間（CUDA event，開始事件記在 I/O stream 上，複製完成時讀取 elapsed）÷ 位元組數。第 51、52 個值（`h2d_ns`、`h2d_bytes`）。同步的載回不計。
 - 0 表示尚未量到。兩者都是引擎的計時，不是牆鐘，所以不受排程器輪詢的延遲影響。
-- 排程器以這些累計值的差（每次至少 64 MiB 才學習，之後指數平滑 0.3）更新載入速度的估計（`frontend/worker.py` 的 `learn_speeds`）。引擎重新啟動時計數器歸零，排程器會重新設定基準。
+- 排程器以這些累計值的差（每次至少 512 MiB（小讀取不會拉低估計） 才學習，之後指數平滑 0.3）更新載入速度的估計（`frontend/worker.py` 的 `learn_speeds`）。引擎重新啟動時計數器歸零，排程器會重新設定基準。
 
 **SPILL_READ_THREADS**（預設 4，範圍 1–16）：一個還原的 chunk 檔由這麼多執行緒平行讀取（每個執行緒自己的檔案、自己的雜湊；`bad` 仍是驗證失敗的最小 chunk 索引）。`1` 與舊版行為相同。在 Linux 上讀檔前還會呼叫 `posix_fadvise(SEQUENTIAL)`。單一執行緒的讀取佇列深度只有 1，所以預設不是 1（實際最佳值請用 `tools/ssd_bench.py` 在本機量）。
 
