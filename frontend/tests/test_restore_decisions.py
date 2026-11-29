@@ -114,7 +114,7 @@ def test_not_worth_loading_keeps_its_numbers():
     assert w["n"] == 1 and w["bytes"] == 3 * GB and abs(w["load_s"] - load) < 1e-9
     assert abs(w["recompute_s"] - 1_000 / worker.PREFILL_TPS_DEFAULT) < 1e-9
     assert w["last"] == {"tokens": 1_000, "bytes": 3 * GB, "load_s": w["load_s"], "recompute_s": w["recompute_s"],
-                         "bandwidth": worker.RESTORE_BW_SSD, "prefill_tps": worker.PREFILL_TPS_DEFAULT}
+                         "bandwidth": worker.RESTORE_BW_SSD, "prefill_tps": worker.PREFILL_TPS_DEFAULT, "prefill_tps_raw": None}
     assert s.m['q27:restore_not_worth_bytes_total{tier="ssd"}'] == 3 * GB
     assert abs(s.m['q27:restore_not_worth_load_seconds_total{tier="ssd"}'] - load) < 1e-9
     # a second one sums

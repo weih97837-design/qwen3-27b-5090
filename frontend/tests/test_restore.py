@@ -244,15 +244,18 @@ def test_load_versus_recompute_decision():
     assert s.prefill_tps == 16384
     assert s.est_recompute_s(16384) == 1.0
     # exactly at the margin: not worth it
-    s.restore_pinned, s.prefill_tps = False, 1000.0
+    s.restore_pinned, s.prefill_tps = False, 4000.0  # (inside PREFILL_TPS_CLAMP: used as measured)
     load = 6 * GB / worker.RESTORE_BW_RAM_PAGEABLE + worker.RESTORE_OVERHEAD_S
-    pos = int(load / worker.RESTORE_MARGIN * 1000.0)
+    pos = int(load / worker.RESTORE_MARGIN * 4000.0)
     assert not s.worth_loading(ram_match(pos=pos, nbytes=6 * GB))
     assert s.worth_loading(ram_match(pos=pos + 5, nbytes=6 * GB))
-    # an SSD entry: 4.5 GB at 2 GB/s = 2.3 s
-    assert s.worth_loading(ram_match(pos=200_000, nbytes=int(4.5 * GB), on_disk=True))  # 200 s to compute at 1000 tok/s
+    # an SSD entry: 4.5 GB at the default 3 GB/s = 1.55 s
+    assert s.worth_loading(ram_match(pos=200_000, nbytes=int(4.5 * GB), on_disk=True))  # 50 s to compute at 4000 tok/s
+    # a raw 200,000 tok/s is clamped to 24,000 (the top of PREFILL_TPS_CLAMP): 200k takes 8.3 s, but 20k takes 0.83 s
     s.prefill_tps = 200_000.0
-    assert not s.worth_loading(ram_match(pos=200_000, nbytes=int(4.5 * GB), on_disk=True))  # 1 s to compute
+    assert s.prefill_speed() == (24_000.0, 200_000.0)
+    assert s.worth_loading(ram_match(pos=200_000, nbytes=int(4.5 * GB), on_disk=True))
+    assert not s.worth_loading(ram_match(pos=20_000, nbytes=int(4.5 * GB), on_disk=True))
 
 
 def test_not_worth_loading_recomputes_and_keeps_prefix_begin_from_loading_it():
