@@ -125,7 +125,7 @@ def test_recent_entries_have_the_documented_fields(base, live):
     import json
     e = json.loads(get(base, "/admin/zero_hits")[1])["recent"][0]
     assert set(e) == {"ts", "agent", "prompt_tokens", "reason", "gap_s", "earlier_age_s", "restore", "restore_tier", "restore_pos",
-                      "est_load_s", "est_recompute_s"}
+                      "est_load_s", "est_recompute_s", "shared_tokens", "shared_with", "shared_age_s", "shared_tokens_pct"}
     assert e["prompt_tokens"] == len(LONG) and e["agent"] == "a"
 
 

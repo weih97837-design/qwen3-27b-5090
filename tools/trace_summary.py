@@ -302,6 +302,13 @@ def render_zero_hit(z):
     for r in zero_hit.REASONS:
         if R[r]["count"]:
             L.append(f"  {r}: {REASON_ZH[r]}")
+    L.append(f"  共用前綴（與最像的前一請求相同的開頭，以 256 token 為單位；比對最近 {z['full_cap']} 個長請求的完整雜湊）：")
+    for r in zero_hit.REASONS:
+        b = R[r]
+        if not b["count"] or b["median_shared_tokens"] is None:
+            continue
+        sv = "" if b["savable_tokens"] is None else f"；可省（checkpoint 於分岔處）合計 {b['savable_tokens']:,} token"
+        L.append(f"    {r:<26} 中位數 {b['median_shared_tokens']:,.0f} token{sv}")
     d = R["restore_declined"]
     if d["count"]:
         L.append("  restore_declined: 找到存檔卻沒用上（還原結果 tier outcome: 數量）：")
@@ -317,10 +324,12 @@ def render_zero_hit(z):
             continue
         L.append(f"  {r} 範例（最多 {zero_hit.EXAMPLES} 筆；無 prompt 文字）：")
         L.append("    agent                          prompt tokens   " + ("前綴前一請求相隔 s" if r == "evicted_or_missed" else "與前次請求相隔 s")
-                 + "   還原結果")
+                 + "   共用前綴 token   還原結果")
         for x in ex:
             gap = "-" if x["gap_s"] is None else f"{x['gap_s']:.1f}"
-            L.append(f"    {x['agent']:<30} {x['prompt_tokens']:>13}   {gap:>20}   {x['restore_tier'] or 'none'} {x['restore'] or 'none'}")
+            shared = "-" if x.get("shared_tokens") is None else f"{x['shared_tokens']:,}"
+            L.append(f"    {x['agent']:<30} {x['prompt_tokens']:>13}   {gap:>20}   {shared:>13}   "
+                     f"{x['restore_tier'] or 'none'} {x['restore'] or 'none'}")
     return "\n".join(L)
 
 
