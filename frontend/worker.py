@@ -27,7 +27,11 @@ checkpoint the tiered cache holds in host RAM or on the SSD, the engine restores
 (Engine.spill_restore_begin) and the request waits in state "restoring" (keeping its place in the queue) while the
 requests behind it are admitted and the engine goes on. Each loop iteration polls the restores; a finished one makes the
 request admissible, and its prefix_begin hits the restored checkpoint. A restore is started only when loading is clearly
-faster than computing the prompt again (RESTORE_MARGIN); after RESTORE_TIMEOUT_S the request stops waiting.
+faster than computing the prompt again (RESTORE_MARGIN), and only when the admission would let the request in with the
+restored prefix counted (admit_reason): a checkpoint is not held in the engine while the request still waits for room (the
+request stays queued without a restore, counted as restore_deferred_total, and is checked again after ADMIT_RECHECK). After
+RESTORE_TIMEOUT_S the request stops waiting. A checkpoint restored for a request that still lost it before its prefix_begin
+(the pool filled up meanwhile: the prefix_begin recomputed it) is counted as restored_lost, with the tokens it wasted.
 
 Messages (pickled tuples). In: ("submit", rid, request), ("cancel", rid), ("config", changes, n), ("stop",).
 Out: ("ready", info), ("start", rid, info), ("tok", rid, [ids][, logprobs: per id (logprob, [(id, logprob)])]), ("done", rid, finish, info),
@@ -92,7 +96,10 @@ RESTORE_POLL_S = 0.005          # the loop's wait for a message while only resto
 RESTORE_DECISIONS = ("started", "joined", "not_worth_loading", "no_kv_room", "spill_room_refused", "skipped_busy", "chunk_missing",
                      "damaged", "begin_refused", "lookup_failed")
 RESTORE_ENDS = ("restored", "failed", "timed_out")
-RESTORE_OUTCOMES = ("matched",) + RESTORE_DECISIONS + RESTORE_ENDS + ("sync_restored",)
+# restored_lost: a request whose restore finished ("restored") but whose prefix_begin reused less than the restored prefix (the
+# checkpoint was evicted while the request waited for admission): counted once at its first begin, next to sync_restored. It is not
+# a per-check decision (matched != sum without it), and the request keeps "restored" as its own outcome (the trace, the zero-hit view).
+RESTORE_OUTCOMES = ("matched",) + RESTORE_DECISIONS + RESTORE_ENDS + ("sync_restored", "restored_lost")
 RESTORE_NONE_OUTCOMES = ("no_match", "not_checked", "lookup_failed")  # tier "none": no entry / the request was never checked
 RESTORE_TIERS = ("ram", "ssd")
 # The engine's spill_restore_begin refusal counters (spill_stats) -> the decision they mean (a begin that returned 0; checked in order)
@@ -253,6 +260,8 @@ class Seq:
         self.restoring = None    # the restore record this request waits for (Scheduler.maybe_restore), or None
         self.restore_checked = False  # spill_match asked for this stay in the queue
         self.restore_id = None   # the spilled entry whose restore it waited for (engine.spill_release after begin)
+        self.restore_defer_until = 0.0  # maybe_restore: no re-check of a deferred request before this time (ADMIT_RECHECK)
+        self.restore_defer_reason = None  # why it was deferred last (restore_deferred_total counts a stay once per reason)
         self.restore_pos = 0     # tokens of its prompt that entry covers (their pages are counted in its need, not as room)
         self.trace_src = None    # where its async restore loaded from ("ram" / "ssd"; the request trace)
         self.restore_outcome = None  # the last restore decision for it (RESTORE_OUTCOMES / RESTORE_NONE_OUTCOMES; the trace's req.restore)
@@ -834,20 +843,28 @@ class Scheduler:
 
     # ------------------------------------------------------------ admission (P7-14)
 
+    def admit_reason(self, s, cached=0):
+        """Why admit() would hold s with `cached` tokens of its prompt already in the KV pool: "kv" (no room), "speed" (one more
+        request would slow each one below MIN_SEQ_TPS), or None (let in). Side-effect free: it touches neither held / held_until
+        nor the metrics or events (admit keeps that bookkeeping, maybe_restore asks it before a restore starts). With nothing
+        running the first request always starts."""
+        if not self.alive:
+            return None
+        # (a suspended request waits for room even without ADMIT_KV: let in at once, it would run out again)
+        if (self.admit_kv or s.preempted) and not self.kv_room(s, cached=cached):
+            return "kv"
+        if self.min_tps > 0 and self.predicted_rate(len(self.alive) + 1) < self.min_tps:
+            return "speed"
+        return None
+
     def admit(self, s):
         """Whether the first waiting request may start now (below the target number of requests)."""
         held, until = self.held_until
         if held is s and time.time() < until:
             return False
-        reason = None
-        if self.alive:
-            # (a suspended request waits for room even without ADMIT_KV: let in at once, it would run out again)
-            # (a request whose restore has finished still holds its restored prefix: that is no extra need)
-            cached = s.restore_pos if s.restore_id is not None else 0
-            if (self.admit_kv or s.preempted) and not self.kv_room(s, cached=cached):
-                reason = "kv"
-            elif self.min_tps > 0 and self.predicted_rate(len(self.alive) + 1) < self.min_tps:
-                reason = "speed"
+        # (a request whose restore has finished still holds its restored prefix: that is no extra need)
+        cached = s.restore_pos if self.alive and s.restore_id is not None else 0
+        reason = self.admit_reason(s, cached=cached)
         if reason:
             s.held_reason = reason
         if reason and not s.held:
@@ -930,6 +947,9 @@ class Scheduler:
         admitted as usual, and prefix_begin does what it did before (a match judged not worth loading is not promoted)."""
         if s.restore_checked:
             return False
+        now = time.time()
+        if now < s.restore_defer_until:  # (deferred a moment ago: not asked again before ADMIT_RECHECK)
+            return False
         s.restore_checked = True
         tier = "none"  # (the counters: where the matched entry is, once known)
         try:
@@ -938,6 +958,17 @@ class Scheduler:
                 self.note_restore("none", "no_match", s)
                 return False
             tier = "ssd" if m.get("on_disk") else "ram"
+            # A restore is started (and its checkpoint held in the engine) only if the admission would let s in once it has
+            # finished: else s waits as it does without one, and this check is made again (the decision is not consumed).
+            why = self.admit_reason(s, cached=m["pos"])
+            if why is not None:
+                s.restore_checked = False
+                s.restore_defer_until = now + ADMIT_RECHECK
+                if s.restore_defer_reason != why:
+                    s.restore_defer_reason = why
+                    self.m[f'q27:restore_deferred_total{{reason="{why}"}}'] += 1
+                return False
+            s.restore_defer_reason = None
             s.restore_match = m.get("pos")
             self.note_restore(tier, "matched")
             rec = self.restores.get(m["id"])
@@ -1022,6 +1053,16 @@ class Scheduler:
         except Exception:  # noqa: BLE001
             pass
 
+    def note_lost(self, s, cached, pos):
+        """A request whose restore had finished began with `cached` < `pos` tokens: the restored checkpoint was lost before its
+        prefix_begin (evicted under page pressure while it waited for admission). Counted as restored_lost (per tier) and its
+        tokens summed; s keeps "restored" as its outcome (the trace and the zero-hit view read that). Never raises."""
+        try:
+            self.note_restore(s.restore_tier or s.trace_src or "ram", "restored_lost")
+            self.m["q27:restore_lost_tokens_total"] += pos - cached
+        except Exception:  # noqa: BLE001
+            pass
+
     def refusal_counts(self):
         """The engine's spill_restore_begin refusal counters (RESTORE_REFUSALS) before a begin, or None (an engine without them)."""
         try:
@@ -1058,7 +1099,7 @@ class Scheduler:
             counts.setdefault(tier, {})[outcome] = n
         used, raw = self.prefill_speed()
         return {"counts": counts, "not_worth": {t: dict(w) for t, w in (self.restore_not_worth or {}).items()},
-                "prefill_tps": used, "prefill_tps_raw": raw,
+                "lost_tokens": int(self.m["q27:restore_lost_tokens_total"]), "prefill_tps": used, "prefill_tps_raw": raw,
                 "outcomes": list(RESTORE_OUTCOMES), "none_outcomes": list(RESTORE_NONE_OUTCOMES)}
 
     def tiers_with_decisions(self, block):
@@ -1512,6 +1553,8 @@ class Scheduler:
         tr = time.perf_counter()
         restored0 = self.restored_count()
         split0 = self.trace_split() if s.cached is None else None  # (the trace and the sync_restored counter)
+        # The checkpoint a finished restore loaded for s (release_restored resets restore_pos below): the first begin only
+        restored_pos = s.restore_pos if s.cached is None and s.restore_outcome == "restored" else 0
         try:
             cached = self.engine.prefix_begin(s.eng_ids, at=s.at, spec=self.spec)
         finally:
@@ -1524,6 +1567,8 @@ class Scheduler:
         s.started, s.fed = True, cached
         if s.cached is None:
             s.cached, s.begun = cached, time.time()
+            if restored_pos and cached + PAGE < restored_pos:  # (the restored prefix was evicted before it was used: recomputed)
+                self.note_lost(s, cached, restored_pos)
             data = s.ids_bytes()
             s.head = request_trace.head_hashes(data)  # (the live zero-hit view: the start message carries the first 16 ...)
             # ... and, for a long prompt, the whole chain packed (8 B a block, <= 8 KB): the shared-prefix depth (tools/zero_hit.py)

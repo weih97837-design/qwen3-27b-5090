@@ -257,6 +257,7 @@ def render(s):
 
 
 REASON_ZH = {  # one line per reason (zh-TW), the same text as the status page's card
+    "restore_lost": "載回後遺失：存檔已載回 GPU，但請求開始前被擠掉，只好重算（KV 池太滿，請求等太久）",
     "restore_declined": "找到存檔但沒載入：引擎在 RAM／SSD 找到符合的存檔（>= 4096 token），卻判定不值得載入或沒空間（看還原結果）",
     "first_seen": "全新：agent 在窗口內首次出現，且第一個區塊的雜湊從未出現",
     "agent_returned_after_gap": "回頭的 agent：距上次請求超過 600 秒（每日或隔夜才回來的 agent）",

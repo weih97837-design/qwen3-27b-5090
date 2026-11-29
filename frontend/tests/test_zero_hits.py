@@ -305,15 +305,16 @@ def test_metrics_count_the_restore_declined_reason(base, engine_stub, live):
     assert f'q27:zero_hit_tokens_total{{reason="restore_declined"}} {len(LONG)}' in text
 
 
-def test_the_json_lists_restore_declined_first(base, live):
+def test_the_json_lists_restore_lost_then_restore_declined_first(base, live):
     stats.zero_hit_start(zh_of(LONG, "a", 1000.0, restore="chunk_missing", tier="ssd", pos=len(LONG)))
     j = json.loads(get(base, "/admin/zero_hits")[1])
-    assert list(j["totals"])[0] == "restore_declined" and j["totals"]["restore_declined"]["count"] == 1
+    assert list(j["totals"])[:2] == ["restore_lost", "restore_declined"] and j["totals"]["restore_declined"]["count"] == 1
 
 
-def test_the_status_card_shows_restore_declined_first_with_its_explanation():
+def test_the_status_card_shows_restore_lost_then_restore_declined_first_with_its_explanation():
     html = (HERE.parents[1] / "ui" / "index.html").read_text(encoding="utf-8")
-    assert html.index('["restore_declined"') < html.index('["first_seen"')
+    assert html.index('["restore_lost"') < html.index('["restore_declined"') < html.index('["first_seen"')
+    assert "載回後遺失：存檔已載回 GPU，但請求開始前被擠掉，只好重算（KV 池太滿，請求等太久）" in html
     assert "找到存檔但沒載入：引擎在 RAM／SSD 找到符合的存檔（>= 4096 token），卻判定不值得載入或沒空間（看還原結果）" in html
 
 
@@ -321,7 +322,26 @@ def test_every_engine_restore_outcome_is_classified_on_purpose():
     """Each name the engine can report is either declined (restore_declined) or deliberately not: a new outcome name fails here
     until someone decides which it is (tools/zero_hit.py DECLINED)."""
     import worker
-    not_declined = {"matched", "started", "joined", "restored", "sync_restored", "no_match", "not_checked"}
+    not_declined = {"matched", "started", "joined", "restored", "restored_lost", "sync_restored", "no_match", "not_checked"}
     names = set(worker.RESTORE_OUTCOMES) | set(worker.RESTORE_NONE_OUTCOMES)
     assert zero_hit.DECLINED <= names
     assert names == set(zero_hit.DECLINED) | not_declined, sorted(names ^ (set(zero_hit.DECLINED) | not_declined))
+
+
+# ------------------------------------------------------------------ restore_lost: the checkpoint was loaded and lost before the begin
+
+def test_a_lost_restore_is_restore_lost_in_the_view_its_recent_entry_and_the_metrics(base, engine_stub, live):
+    stats.zero_hit_start(zh_of(LONG, "a/s1", 1000.0, restore="restored", tier="ram", pos=len(LONG)))
+    snap = live.snapshot(now=1001.0)
+    assert snap["totals"]["restore_lost"] == {"count": 1, "tokens": len(LONG)}
+    assert snap["totals"]["restore_declined"]["count"] == 0
+    e = snap["recent"][0]
+    assert e["reason"] == "restore_lost" and e["restore"] == "restored" and e["restore_tier"] == "ram" and e["restore_pos"] == len(LONG)
+    text = get(base, "/metrics")[1].decode()
+    assert 'q27:zero_hit_requests_total{reason="restore_lost"} 1' in text
+    assert f'q27:zero_hit_tokens_total{{reason="restore_lost"}} {len(LONG)}' in text
+
+
+def test_a_restored_entry_that_was_used_is_not_a_zero_hit_at_all(live):
+    stats.zero_hit_start(zh_of(LONG, "a/s1", 1000.0, cached=len(LONG), restore="restored", tier="ram", pos=len(LONG)))
+    assert live.snapshot(now=1001.0)["totals"]["restore_lost"]["count"] == 0

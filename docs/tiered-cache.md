@@ -621,6 +621,7 @@ int q27_spill_set_ssd_gate(void* m, int on, int64_t min_tokens, double watermark
 | `lookup_failed` | 查詢過程發生例外（在 `spill_match` 之前為 `tier="none"`） |
 | `restored`／`failed`／`timed_out` | 已開始的載回結束：成功、失敗、超過 30 s（逾時後才完成的不再計一次） |
 | `sync_restored` | 第一次 `prefix_begin` 自己同步載回了分層 entry（沒有等背景載回） |
+| `restored_lost` | 載回完成（`restored`）的請求，第一次 `prefix_begin` 只用到的 token 比載回的存檔少一個頁以上：存檔在請求開始前被擠掉（與 `restored` 各計一次；不是逐次排隊的決策，所以不計入 `matched` 的和）。其 token 數另計 `q27:restore_lost_tokens_total`（`pos` − `cached`），狀態頁「還原決策」的表格與「載回後遺失 N 次，共 X token」一行顯示 |
 | `no_match`（none） | `spill_match` 沒有找到 entry |
 | `not_checked`（none） | 請求開始時這次排隊沒有做過還原檢查（`SPILL_ASYNC_PROMOTE` 關閉） |
 
@@ -628,7 +629,15 @@ int q27_spill_set_ssd_gate(void* m, int on, int64_t min_tokens, double watermark
 引擎端的拒絕原因來自 `spill_stats` 新增的 `restore_refused_busy`、`restore_refused_room`、`restore_dropped_missing`（第 46–48 個值）：frontend 在 `spill_restore_begin` 前後各讀一次，
 看哪一個增加。
 
-**輸出**：`/metrics` 的 `q27:restore_decisions_total{tier,outcome}`、`q27:restore_not_worth_bytes_total{tier}`、`q27:restore_not_worth_load_seconds_total{tier}`、
+**載回的時機（`SPILL_ASYNC_PROMOTE=1`）。** 背景載回開始時，載入的 checkpoint 就由引擎保留給這個請求（不可逐出），直到它的 `prefix_begin`。
+所以排程器只在准入會放行這個請求**即使載回的頁已經算進去**時才開始載回（`Scheduler.admit_reason(s, cached=pos)`，與 `admit()` 同一套判斷，但沒有副作用）。
+若准入仍會擋下（KV 池放不下它的剩餘 prompt，或一個新請求會讓每個請求低於 `MIN_SEQ_TPS`），請求照常排隊、不開始載回，也不消耗這次的檢查；
+之後每隔 `ADMIT_RECHECK` 秒（每個請求）才再檢查一次，直到准入放行。這時候仍有 `no_kv_room`：那是載回本身所需的頁（`kv_room` 加上 `extra`）。
+`q27:restore_deferred_total{reason}`（`kv`／`speed`）計數這種延後：同一個請求在同一個原因下只計一次（原因改變時再計）。
+延後不改變排隊順序，也不加事件或其他指標。已知的縫隙：一個正在載回的 entry，之後才來的請求若被准入擋下，不會先加入它（准入放行時，若載入還在進行才加入；已完成則另起一次載回，與原本的行為相同，見 `worker.py` 的 `maybe_restore`）；
+載入途中准入放行的其他請求仍可能把頁用掉，此時 `restored_lost` 會記下來（它衡量剩下的遺失）。
+
+**輸出**：`/metrics` 的 `q27:restore_decisions_total{tier,outcome}`、`q27:restore_lost_tokens_total`、`q27:restore_deferred_total{reason}`、`q27:restore_not_worth_bytes_total{tier}`、`q27:restore_not_worth_load_seconds_total{tier}`、
 `q27:restore_not_worth_recompute_seconds_total{tier}`、`q27:prefill_tps_used`、`q27:prefill_tps_raw`（gauge）、`q27:tier_restore_refused_*`；統計快照的 `restore_decisions`（`counts`、`not_worth`；也放在 tiers 區塊內），
 狀態頁分層快取面板可展開的「還原決策」小表；請求軌跡 `req` 的 `restore` 與 `restore_tier`（`docs/request-trace.md`），`tools/trace_summary.py` 會印一行彙總。
 
