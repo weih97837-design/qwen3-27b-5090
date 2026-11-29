@@ -5,6 +5,10 @@ Shared by tools/trace_summary.py (offline: the req events of a trace, in time or
 every request that began, with its first block hashes, when it finishes). Stdlib only, no engine.
 
 Each zero-hit request gets exactly one reason, evaluated in this order:
+  restore_declined          the engine found a spilled (RAM or SSD) entry covering >= THRESHOLD tokens of this prompt and did not use
+                            it: the restore outcome is one of DECLINED (not_worth_loading, no_kv_room, ...). A match shorter than
+                            THRESHOLD (a tiny one the engine rightly declined) or an unknown match length is not this reason. The
+                            engine's evidence beats the history guesses below, and it holds in the window start too
   first_seen                the agent has no earlier request in the window and its first block hash was never seen there
   agent_returned_after_gap  the agent's previous request is more than GAP_S seconds earlier
   diverged_early            the agent's previous request is within GAP_S, but none of the agent's earlier requests shares a
@@ -37,7 +41,12 @@ AGENT_CAP = 4096                 # agents with a last-seen time kept (LRU)
 RING = 200                       # zero-hit requests kept by the live view
 EXAMPLES = 10                    # examples per reason in the offline summary
 TOP_AGENTS = 10                  # agents in the live agents_top
-REASONS = ("first_seen", "agent_returned_after_gap", "diverged_early", "evicted_or_missed", "other", "window_start")
+# Restore outcomes (frontend/worker.py RESTORE_OUTCOMES) that mean "the entry was found and not used". Not here: no_match / not_checked
+# (no entry), matched / started / joined (still in progress when the request began), restored / sync_restored (used: cached > 0).
+DECLINED = frozenset(("not_worth_loading", "no_kv_room", "spill_room_refused", "skipped_busy", "chunk_missing", "damaged",
+                      "begin_refused", "lookup_failed", "failed", "timed_out"))
+TIERS = ("ram", "ssd")
+REASONS = ("restore_declined", "first_seen", "agent_returned_after_gap", "diverged_early", "evicted_or_missed", "other", "window_start")
 OFF = ("0", "off", "false", "no", "none")  # the ZERO_HIT_STATS values that turn the live view off (as REQUEST_TRACE, any case)
 
 
@@ -57,7 +66,22 @@ def from_req(r):
     return {"ts": float(r["ts"]), "agent": r.get("agent"), "prompt_tokens": int(r.get("prompt_tokens") or 0),
             "cached": r.get("cached"), "h0": blocks[0] if blocks else None,
             "h15": blocks[PREFIX_BLOCKS - 1] if len(blocks) >= PREFIX_BLOCKS else None,
-            "restore": r.get("restore"), "restore_tier": r.get("restore_tier")}
+            "restore": r.get("restore"), "restore_tier": r.get("restore_tier"), **_extra(r)}
+
+
+def declined(rec):
+    """True when the engine found an entry (tier ram or ssd) covering >= THRESHOLD tokens (restore_pos: the match's length, None when
+    unknown) and its restore outcome is a declined one (DECLINED)."""
+    pos = rec.get("restore_pos")
+    return (rec.get("restore_tier") in TIERS and rec.get("restore") in DECLINED
+            and isinstance(pos, int) and not isinstance(pos, bool) and pos >= THRESHOLD)
+
+
+EXTRA = ("restore_pos", "est_load_s", "est_recompute_s")  # the matched length and the decision numbers, when known (None else)
+
+
+def _extra(r):
+    return {k: r.get(k) for k in EXTRA}
 
 
 def _row(reason, gap=None, earlier=None):
@@ -93,6 +117,8 @@ class Classifier:
     def _classify(self, rec):
         ts, ag, h0, h15 = rec["ts"], rec["agent"], rec["h0"], rec["h15"]
         prev = self.last.get(ag)
+        if declined(rec):  # (the engine's own evidence first: it found the entry and did not load it)
+            return _row("restore_declined", None if prev is None else max(0.0, ts - prev))
         if prev is None and (h0 is None or not self.h0.get(h0)):
             return _row("window_start" if ts - self.t0 < self.window_s else "first_seen")
         gap = None
@@ -141,7 +167,8 @@ def from_head(zh):
     """The record of a request from the engine's "zh" info (frontend/worker.py, sent with "start" at begin): the agent, the begin
     time, the prompt length, the cached tokens, its first and PREFIX_BLOCKS-th block hashes, and the restore decision."""
     return {"ts": zh["begun"], "agent": zh["agent"], "prompt_tokens": int(zh.get("prompt_tokens") or 0), "cached": zh.get("cached"),
-            "h0": zh.get("h0"), "h15": zh.get("h15"), "restore": zh.get("restore"), "restore_tier": zh.get("restore_tier")}
+            "h0": zh.get("h0"), "h15": zh.get("h15"), "restore": zh.get("restore"), "restore_tier": zh.get("restore_tier"),
+            **_extra(zh)}
 
 
 class Live:
@@ -171,7 +198,7 @@ class Live:
             if len(self.agents) > AGENT_CAP:
                 self.agents.popitem(last=False)
             self.recent.append({"ts": rec["ts"], "agent": rec["agent"], "prompt_tokens": rec["prompt_tokens"], **res,
-                                "restore": rec["restore"], "restore_tier": rec["restore_tier"]})
+                                "restore": rec["restore"], "restore_tier": rec["restore_tier"], **_extra(rec)})
             return res
 
     def snapshot(self, since=None, now=0.0):
@@ -210,12 +237,12 @@ def median_of(counter):
 
 def summarize(records, window_start=None, cap=OFFLINE_CAP):
     """The offline summary of normalized records (from_req) in time order: per reason count, share of the zero-hit requests, prompt
-    tokens, median prompt length, the top agents, the restore decisions, and up to EXAMPLES examples of the evicted_or_missed and the
-    agent_returned_after_gap ones (numbers and ids only)."""
+    tokens, median prompt length, the top agents, the restore decisions, and up to EXAMPLES examples of the restore_declined,
+    evicted_or_missed and agent_returned_after_gap ones (numbers and ids only)."""
     cls = Classifier(window_start=window_start, cap=cap)
     st = {r: {"count": 0, "tokens": 0, "lengths": collections.Counter(), "agents": collections.Counter(),
               "restore": collections.Counter(), "over_gap": 0, "big": 0} for r in REASONS}
-    examples = {"evicted_or_missed": [], "agent_returned_after_gap": []}
+    examples = {"restore_declined": [], "evicted_or_missed": [], "agent_returned_after_gap": []}
     long_n = big_n = zero = zero_big = n = 0
     for rec in records:
         n += 1
@@ -240,8 +267,9 @@ def summarize(records, window_start=None, cap=OFFLINE_CAP):
             zero_big += 1
         if r in examples and len(examples[r]) < EXAMPLES:
             examples[r].append({"ts": rec["ts"], "agent": rec["agent"], "prompt_tokens": p,
-                                "gap_s": res["gap_s"] if r == "agent_returned_after_gap" else res["earlier_age_s"],
-                                "restore": rec.get("restore"), "restore_tier": rec.get("restore_tier")})
+                                "gap_s": res["earlier_age_s"] if r == "evicted_or_missed" else res["gap_s"],
+                                "restore": rec.get("restore"), "restore_tier": rec.get("restore_tier"),
+                                "restore_pos": rec.get("restore_pos")})
     reasons = {}
     for r in REASONS:
         s = st[r]

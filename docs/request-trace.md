@@ -60,6 +60,7 @@ ZERO_HIT_STATS=0                 # 關閉即時的零命中視圖（/admin/zero_
 | `reusable_from` | 這段可重用前綴來自誰的歷史：`"same"`（共用該最長前綴的歷史 entry 之中有一個屬於同一個 agent，即 agent id 的 `/` 之前那段、快取的 owner）、`"other"`（只有其他 agent 的）、`"none"`（沒有可重用前綴）；無法判斷時為 `null`。歷史（最近 64 段）另外記每段的 agent 名稱，記憶體只多 64 個字串。只是量測：快取依內容查找，與 agent 無關 |
 | `diverged_at` | 與最佳歷史分岔的位置，沒有則 `null` |
 | `restored_from` | 這次命中從分層快取載回時為 `"ram"` 或 `"ssd"`，否則 `null`（無法判斷時為 `null`） |
+| `restore_pos` | 符合的分層快取條目涵蓋的 token 數（沒有符合則為 `null`；`restore_declined` 以它判斷，>= 4096 才算）。`not_worth_loading` 的估算秒數另存為 `est_load_s`、`est_recompute_s`（其他為 `null`）。舊軌跡沒有這些欄位 |
 | `restore` | 這個請求最後一次的還原決策（`worker.py` 的 `RESTORE_OUTCOMES`；見 `docs/tiered-cache.md`「還原決策計數」）：例如 `"started"`、`"joined"`、`"restored"`、`"failed"`、`"timed_out"`、`"not_worth_loading"`、`"no_kv_room"`、`"spill_room_refused"`、`"skipped_busy"`、`"chunk_missing"`、`"damaged"`、`"begin_refused"`、`"lookup_failed"`、`"no_match"`、`"not_checked"`；沒有分層快取或沒有判斷過時為 `null`。舊軌跡沒有這個欄位 |
 | `restore_tier` | 該決策所針對 entry 的位置：`"ram"`、`"ssd"`；沒有 entry（`no_match`、`not_checked`）或沒有決策時為 `null` |
 | `queued_s` | 排隊秒數 |
@@ -162,6 +163,7 @@ python tools/cache_sim.py trace-copy/*.jsonl --policy legacy,smart
 
 | 原因 | 條件 | 怎麼看 |
 |---|---|---|
+| `restore_declined` | 引擎在 RAM 或 SSD 找到涵蓋 >= 4096 token 前綴的存檔（`restore_pos` >= 4096；未知則不算），但還原結果不是成功（`not_worth_loading`、`no_kv_room`、`spill_room_refused`、`skipped_busy`、`chunk_missing`、`damaged`、`begin_refused`、`lookup_failed`、`failed`、`timed_out`） | **找到存檔卻沒用上**：引擎有證據，不是猜測。最先判斷，窗口起點內的也適用。先看狀態頁「還原決策」的估算頻寬與預填速度 |
 | `first_seen` | agent 在窗口內沒有更早的請求，且第一個 256-token 區塊的雜湊從未出現 | 全新的 agent 與提示詞：冷快取是正常的 |
 | `agent_returned_after_gap` | agent 的上一個請求距今超過 600 s | 隔了一段時間才回來（每日、隔夜）；快取多半已被淘汰。報告會列出相隔秒數 |
 | `diverged_early` | 600 s 內有上一個請求，但 agent 所有更早請求與它的共同前綴都 < 4096 token | 提示詞開頭就變了（system prompt、工具定義）：不是快取的錯，而是 agent 的前綴不穩定 |
@@ -169,6 +171,7 @@ python tools/cache_sim.py trace-copy/*.jsonl --policy legacy,smart
 | `other` | 以上都不是（例如只有 agent 不同、共同前綴在 4096 以下） | 通常是另一個 agent 的前綴只共享了開頭的區塊 |
 | `window_start` | 窗口開始後 300 s 內、本來會被歸為 `first_seen` 的請求（`totals` 與 `/metrics` 中獨立列出） | 窗口前的歷史未知（離線：軌跡從中途開始；即時：伺服器啟動後）。不計入 `first_seen` |
 
+- **`restore_declined` 的邊界。** 看 `restore_tier`（`ram`／`ssd`）、`restore` 與 `restore_pos`（符合的存檔涵蓋的 token 數）：`restore_pos` < 4096（例如 704 token 的 SSD 條目，引擎判定不值得，這是對的）或未知時，不算 `restore_declined`，照常往下分類；恰為 4096 算。`none no_match`（沒有存檔）、`none not_checked`、`matched`、`started`、`joined`（還原仍在進行，請求開始時尚未定案）、`restored`、`sync_restored`（已用上，cached 會 > 0）都不算。所以 `restore_declined` 永遠不會是 `none` 的結果，也不會是成功的還原。
 - **門檻與邊界。** 4096 token 是 16 個區塊。兩個提示詞共享 4096 token 的前綴，等於它們第 16 個區塊的鏈式雜湊相同（每個鏈式雜湊涵蓋它之前的全部 token），所以只比對第 1 與第 16 個區塊。區塊內的共同前綴不足一個區塊的部分不計：共享 4095 token 不算共享 4096。恰為 4096 token 算長；恰為 600 s 不算回頭（> 600 s 才算）。
 - **比對範圍。** 離線（`tools/trace_summary.py`）比對最近 65536 個請求的雜湊；即時視圖（伺服器）比對最近 4096 個（`tools/zero_hit.py` 的 `OFFLINE_CAP`、`CAP`）。每個 agent 的上一個請求時間另有 4096 個 agent 的 LRU。更早的請求不再比對，所以它的共享會被歸為 `other` 或 `first_seen`，而不是 `evicted_or_missed`。
 - **引擎重啟。** 伺服器保留的歷史在引擎重啟（或 `/admin/engine` 卸載、重載）後仍在，但 RAM 裡的快取已空；SSD 分層若保留（預設開啟，見 `docs/tiered-cache.md`），部分前綴還能找回。重啟後與重啟前共享前綴卻 cached = 0 的請求多半會落在 `evicted_or_missed`：先看它的還原結果（`none no_match`、`none not_checked`），再對照引擎的啟動時間（`engine ready` 的紀錄）。這一段不一定是快取的 bug。
@@ -176,11 +179,23 @@ python tools/cache_sim.py trace-copy/*.jsonl --policy legacy,smart
 - **在途的請求。** 「更早的共享請求」可能仍在進行中（還沒寫入快取），此時 cached = 0 不一定是失效。`evicted_or_missed` 的範例可以用它的 `done` 時間對照。
 - **開始與結束。** 即時與離線都以請求**開始**（begin，與軌跡的 `req` 事件同一時刻）為準：在佇列中就取消、從未開始的請求兩者都不計；開始後出錯的請求兩者都計。
 
+### 怎麼讀 `restore_declined`
+
+`restore_declined` 是最可以採取行動的一類：引擎已經找到符合的存檔（RAM 或 SSD），卻沒有載入它，所以這次請求從零開始預填。**先看它的還原結果**（`restore_tier restore`）：
+
+- `ssd not_worth_loading`（`restore_pos` 與 `est_load_s`／`est_recompute_s` 見即時的 `recent` 項目）：引擎估計載入比重算慢。**先看狀態頁「還原決策」的估算頻寬與預填速度**：若估算的 SSD 頻寬偏低，或預填速度偏高，就會判定不值得。頻寬是實測值（有上下限），沒有實測時用預設值。
+- `ram no_kv_room`、`ssd spill_room_refused`：KV 池或分層快取沒有空間。這表示容量不足，看 `docs/tiered-cache.md` 的容量設定。
+- `skipped_busy`：引擎忙，這次不還原；通常是短暫的，大量出現時表示還原排隊太久。
+- `chunk_missing`、`damaged`：存檔的區塊遺失或毀損，值得查 SSD 分層的檔案。
+- `failed`、`timed_out`、`begin_refused`、`lookup_failed`：還原本身出錯，請看引擎紀錄。
+
+離線：`trace_summary.py` 的「零命中分析」會列出 `restore_declined` 的數量與還原結果（tier outcome: 數量），並列出範例（agent、prompt tokens、與前次請求相隔秒數、還原結果）。即時的 `recent` 項目另有 `restore_pos`（符合的存檔涵蓋的 token 數）與 `est_load_s`、`est_recompute_s`（只有 `not_worth_loading` 有估算值，其他為 null）；估算的頻寬請看「還原決策」。
+
 ### 怎麼讀 `evicted_or_missed`
 
 離線：`trace_summary.py` 的「零命中分析」列出每類的數量、占比（占零命中請求的比例）、prompt token 合計、prompt 長度中位數與前 5 個 agent。`evicted_or_missed` 另列：
 
-- **還原結果**（`restore_tier restore`，即請求的 `req.restore_tier` 與 `req.restore`，見上面的軌跡欄位）。`none no_match`：分層快取（RAM、SSD）裡沒有那段前綴的條目，典型的淘汰；`none not_checked`：這個請求從未被檢查還原。`ram`／`ssd` 加結果：找到條目，結果說明之後怎麼了。`not_worth_loading`：重算比載入快，所以不載入。`no_kv_room`、`spill_room_refused`：KV 池或分層快取沒有空間。`skipped_busy`：引擎忙，這次不還原。`restored`、`sync_restored`：還原成功，卻仍然 cached = 0，這是需要追查的 bug（條目到了但沒有被用上）。`failed`、`timed_out`、`damaged`、`chunk_missing`、`begin_refused`、`lookup_failed`：還原本身出錯。
+- **還原結果**（`restore_tier restore`，即請求的 `req.restore_tier` 與 `req.restore`，見上面的軌跡欄位）。`none no_match`：分層快取（RAM、SSD）裡沒有那段前綴的條目，典型的淘汰；`none not_checked`：這個請求從未被檢查還原。`ram`／`ssd` 加結果：找到條目，結果說明之後怎麼了。（找到存檔卻沒載入的結果，`not_worth_loading`、`no_kv_room` 等，已歸入 `restore_declined`，見上面。）`skipped_busy` 以外的 `none` 結果同理。`restored`、`sync_restored`：還原成功，卻仍然 cached = 0，這是需要追查的 bug（條目到了但沒有被用上）。`failed`、`timed_out`、`damaged`、`chunk_missing`、`begin_refused`、`lookup_failed`：還原本身出錯。
 - **前一請求超過 600 s 的筆數**：超過 600 s 多半是淘汰（容量或時間）。600 s 內就失效，比較像寫入或查找的問題，優先看。
 - **範例**（最多 10 筆）：agent、prompt tokens、相隔秒數、還原結果。只有數字與 id，沒有提示詞文字。
 

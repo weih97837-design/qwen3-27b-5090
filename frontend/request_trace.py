@@ -209,7 +209,8 @@ class Recorder:
                        "max_tokens": s.max_new, "cached": s.cached, "reusable": s.reusable,
                        "reusable_from": getattr(s, "reusable_from", None), "diverged_at": s.diverged_at,
                        "restored_from": restored_from, "restore": getattr(s, "restore_outcome", None),
-                       "restore_tier": getattr(s, "restore_tier", None), "queued_s": round(s.begun - s.arrival, 4), "blocks": blocks})
+                       "restore_tier": getattr(s, "restore_tier", None), "restore_pos": getattr(s, "restore_match", None),
+                       "queued_s": round(s.begun - s.arrival, 4), "blocks": blocks})
         except Exception as e:  # noqa: BLE001
             self.disable(e)
 

@@ -874,6 +874,7 @@ function drawTrace() {
 }
 // Zero-hit requests (GET /admin/zero_hits, the live view: prompt >= 4096 token with cached = 0, by reason; hidden when it is off)
 const ZH = [
+  ["restore_declined", "找到存檔沒載入", "找到存檔但沒載入：引擎在 RAM／SSD 找到符合的存檔（>= 4096 token），卻判定不值得載入或沒空間（看還原結果）"],
   ["first_seen", "全新", "全新：agent 在窗口內首次出現，且第一個區塊的雜湊從未出現"],
   ["agent_returned_after_gap", "回頭的 agent", "回頭的 agent：距上次請求超過 600 秒（每日或隔夜才回來的 agent）"],
   ["diverged_early", "開頭就變了", "開頭就變了：600 秒內的上一個請求與它的前綴不足 4096 token（system prompt 或工具定義變了）"],

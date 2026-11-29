@@ -223,6 +223,7 @@ def render(s):
 
 
 REASON_ZH = {  # one line per reason (zh-TW), the same text as the status page's card
+    "restore_declined": "找到存檔但沒載入：引擎在 RAM／SSD 找到符合的存檔（>= 4096 token），卻判定不值得載入或沒空間（看還原結果）",
     "first_seen": "全新：agent 在窗口內首次出現，且第一個區塊的雜湊從未出現",
     "agent_returned_after_gap": "回頭的 agent：距上次請求超過 600 秒（每日或隔夜才回來的 agent）",
     "diverged_early": "開頭就變了：600 秒內的上一個請求與它的前綴不足 4096 token（system prompt 或工具定義變了）",
@@ -252,11 +253,16 @@ def render_zero_hit(z):
     for r in zero_hit.REASONS:
         if R[r]["count"]:
             L.append(f"  {r}: {REASON_ZH[r]}")
+    d = R["restore_declined"]
+    if d["count"]:
+        L.append("  restore_declined: 找到存檔卻沒用上（還原結果 tier outcome: 數量）：")
+        L.append("    " + "  ".join(f"{k}: {v}" for k, v in d["restore"].items()))
+        L.append("    先看狀態頁「還原決策」的估算頻寬與預填速度：不值得載入通常是預填比載入快（見 docs/request-trace.md）")
     e = R["evicted_or_missed"]
     if e["count"]:
         L.append(f"  evicted_or_missed: 共享前綴的前一請求超過 600 秒前 {e['over_gap']} 筆（共 {e['count']} 筆）；還原結果（tier outcome: 數量）：")
         L.append("    " + "  ".join(f"{k}: {v}" for k, v in e["restore"].items()))
-    for r in ("evicted_or_missed", "agent_returned_after_gap"):
+    for r in ("restore_declined", "evicted_or_missed", "agent_returned_after_gap"):
         ex = z["examples"][r]
         if not ex:
             continue
