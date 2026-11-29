@@ -78,11 +78,11 @@ RESTORE_BW_MIN_SAMPLE = 64 << 20  # bytes a counter must have moved since the la
 # 194K context; this is in between and leans toward loading.
 PREFILL_TPS_DEFAULT = 8000.0
 PREFILL_TPS_SMOOTH = 0.2        # weight of a new prefill chunk's speed
-# The speed the restore decisions use is the measured one within these multiples of the default (2,000 .. 24,000 tok/s). The
+# The speed the restore decisions use is the measured one within these multiples of the default (2,000 .. 16,000 tok/s). The
 # chunk timing can run ahead of the GPU: prompt_chunks syncs before each chunk but not after the last one (nor do chunk and
 # save_checkpoint), so a call can return before its kernels finish; a reading of 150,000 tok/s was seen for a 27B model on
 # one RTX 5090 (about 5 to 20K real). The clamp bounds that error to 0.25x .. 3x of the default; prefill_tps stays raw.
-PREFILL_TPS_CLAMP = (0.25, 3.0)
+PREFILL_TPS_CLAMP = (0.25, 2.0)
 RESTORE_POLL_S = 0.005          # the loop's wait for a message while only restores are pending
 # Restore decisions (q27:restore_decisions_total{tier,outcome}, the stats snapshot's "restore_decisions", the trace's req.restore;
 # docs/tiered-cache.md "還原決策計數"). tier: where the matched entry is ("ram" / "ssd"), "none" when there is no entry.

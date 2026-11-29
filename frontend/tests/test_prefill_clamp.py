@@ -22,26 +22,26 @@ def with_raw(raw, **kw):
 
 
 def test_the_clamp_has_the_documented_range():
-    assert (LO, HI) == (2_000.0, 24_000.0) and worker.PREFILL_TPS_DEFAULT == 8_000.0
+    assert (LO, HI) == (2_000.0, 16_000.0) and worker.PREFILL_TPS_DEFAULT == 8_000.0
 
 
 def test_both_ends_are_clamped_and_the_raw_value_is_kept():
-    assert with_raw(150_000.0).prefill_speed() == (24_000.0, 150_000.0)
+    assert with_raw(150_000.0).prefill_speed() == (16_000.0, 150_000.0)
     assert with_raw(500.0).prefill_speed() == (2_000.0, 500.0)
     assert with_raw(None).prefill_speed() == (8_000.0, None)
-    assert with_raw(16_384.0).prefill_speed() == (16_384.0, 16_384.0)  # inside the range: used as measured
+    assert with_raw(12_000.0).prefill_speed() == (12_000.0, 12_000.0)  # inside the range: used as measured
 
 
 def test_the_speed_is_clamped_where_the_recompute_time_is_computed():
-    assert with_raw(150_000.0).est_recompute_s(12_288) == 12_288 / 24_000.0
+    assert with_raw(150_000.0).est_recompute_s(12_288) == 12_288 / 16_000.0
     assert with_raw(500.0).est_recompute_s(12_288) == 12_288 / 2_000.0
     assert with_raw(None).est_recompute_s(8_000) == 1.0
 
 
 def test_measure_prefill_still_stores_the_raw_smoothed_speed():
     s = with_raw(None)
-    s.measure_prefill(8192, 0.5)  # 16,384 tok/s raw
-    assert s.prefill_tps == 16_384 and s.prefill_speed()[0] == 16_384
+    s.measure_prefill(6000, 0.5)  # 12,000 tok/s raw
+    assert s.prefill_tps == 12_000 and s.prefill_speed()[0] == 12_000
     s.measure_prefill(8192, 0.001)  # 8.2M tok/s raw: smoothed in, used clamped
     assert s.prefill_tps > 1_000_000 and s.prefill_speed() == (HI, s.prefill_tps)
 
@@ -58,7 +58,7 @@ def test_the_owner_case_flips_to_worth_loading_at_the_clamped_speed():
 
 
 def test_a_100k_ssd_match_at_1_6_gbps_is_worth_loading_at_the_clamped_speed():
-    """Load ~1.3 s; recompute 4.17 s at 24,000 tok/s (0.8 x = 3.3 s: worth), 0.67 s at the raw 150,000 tok/s (not worth)."""
+    """Load ~1.3 s; recompute 6.25 s at 16,000 tok/s (0.8 x = 5.0 s: worth), 0.67 s at the raw 150,000 tok/s (not worth)."""
     m = ram_match(pos=100_000, nbytes=int(2.0 * GB), on_disk=True)
     s = with_raw(150_000.0)
     s.restore_bw = {"ssd": 1.6 * GB}
@@ -78,20 +78,20 @@ def test_the_decision_outcome_follows_the_clamp_through_admission():
     a = seq("a")
     s.waiting.append(a)
     s.admit_waiting()
-    assert eng.begin_calls == [7] and a.restoring is not None  # worth loading at the clamped 24,000 tok/s: started
+    assert eng.begin_calls == [7] and a.restoring is not None  # worth loading at the clamped 16,000 tok/s: started
     assert s.m['q27:restore_decisions_total{tier="ssd",outcome="started"}'] == 1
     assert s.m['q27:restore_decisions_total{tier="ssd",outcome="not_worth_loading"}'] == 0
 
 
 def test_the_not_worth_record_keeps_the_used_and_the_raw_speed():
     s = with_raw(150_000.0)
-    m = ram_match(pos=1_000, nbytes=3 * GB, on_disk=True)  # 1 s to load against 0.04 s to compute at 24,000 tok/s: not worth
+    m = ram_match(pos=1_000, nbytes=3 * GB, on_disk=True)  # 1 s to load against 0.06 s to compute at 16,000 tok/s: not worth
     s.note_not_worth("ssd", m, None)
     w = s.restore_decisions()["not_worth"]["ssd"]
-    assert w["last"]["prefill_tps"] == 24_000.0 and w["last"]["prefill_tps_raw"] == 150_000.0
-    assert w["recompute_s"] == 1_000 / 24_000.0
+    assert w["last"]["prefill_tps"] == 16_000.0 and w["last"]["prefill_tps_raw"] == 150_000.0
+    assert w["recompute_s"] == 1_000 / 16_000.0
     rd = s.restore_decisions()
-    assert rd["prefill_tps"] == 24_000.0 and rd["prefill_tps_raw"] == 150_000.0
+    assert rd["prefill_tps"] == 16_000.0 and rd["prefill_tps_raw"] == 150_000.0
 
 
 def test_an_unmeasured_speed_records_the_default_and_no_raw_value():
@@ -107,7 +107,7 @@ def test_the_gauges_are_exported_with_the_used_and_the_raw_speed():
     s.clock, s.share, s.engine_seqs, s.tiers = worker.EngineClock(), 1.0, 4, None
     s.client_metrics = lambda: {}
     m = s.metrics()
-    assert m["q27:prefill_tps_used"] == 24_000.0 and m["q27:prefill_tps_raw"] == 150_000.0
+    assert m["q27:prefill_tps_used"] == 16_000.0 and m["q27:prefill_tps_raw"] == 150_000.0
     s.prefill_tps = None
     m = s.metrics()
     assert m["q27:prefill_tps_used"] == 8_000.0 and m["q27:prefill_tps_raw"] == 0.0  # (0: not measured yet)
@@ -135,11 +135,11 @@ def test_the_status_line_text_for_the_clamped_unmeasured_and_the_20_percent_case
     html = (HERE.parents[0] / "ui" / "index.html").read_text(encoding="utf-8")
     fmt = re.search(r"const fmtRate = .*?;\n", html).group(0)
     fn = re.search(r"function prefillLine\(used, raw\) \{.*?\n\}\n", html, re.S).group(0)
-    script = fmt + fn + ("for (const [u, r] of [[24000, 150000], [8000, null], [24000, 20000]])"
+    script = fmt + fn + ("for (const [u, r] of [[16000, 150000], [8000, null], [16000, 20000]])"
                          " console.log(prefillLine(u, r));")
     with tempfile.TemporaryDirectory() as d:  # (the script is written to a fresh directory of its own)
         path = pathlib.Path(d) / "check.js"
         path.write_text(script, encoding="utf-8")
         out = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=60).stdout.splitlines()
-    assert out == ["預填速度 24.00K tok/s（實測 150.00K，已限制範圍）", "預填速度 8.00K tok/s（尚未實測，用預設值）",
-                   "預填速度 24.00K tok/s"]
+    assert out == ["預填速度 16.00K tok/s（實測 150.00K，已限制範圍）", "預填速度 8.00K tok/s（尚未實測，用預設值）",
+                   "預填速度 16.00K tok/s"]

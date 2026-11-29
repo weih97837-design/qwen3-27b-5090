@@ -657,7 +657,7 @@ python tools/ssd_bench.py --dir D:\kvcache [--gib 4] [--threads 1,2,4,8] [--bloc
 
 ## 預填速度與限制範圍
 
-還原決策用的重算時間 = token 數 ÷ 預填速度。預填速度是由每個預填 chunk 的牆鐘時間實測（`measure_prefill`，平滑係數 0.2），但 `prompt_chunks` 只在每個 chunk 開始前同步 GPU，最後一個 chunk 之後（以及 `chunk`、`save_checkpoint` 裡）沒有找到同步，所以一次引擎呼叫可能在 GPU 做完前就返回，牆鐘時間偏短、實測偏高（實機看過 150,000 tok/s，這個 27B 模型在單張 RTX 5090 上實際約 5 到 20K tok/s）。因此決策用的速度限制在預設值的 0.25 到 3 倍之間（`PREFILL_TPS_CLAMP`，即 2,000 到 24,000 tok/s），未實測時用預設 8,000 tok/s。`prefill_tps` 仍是原始實測值；還原決策的記錄（`not_worth_loading` 的 `last`）同時保存 `prefill_tps`（實際使用）與 `prefill_tps_raw`（原始）。狀態頁「還原決策」顯示「預填速度 X tok/s」，原始值與使用值相差超過 20% 時加註「（實測 Y，已限制範圍）」。`/metrics` 的 `q27:prefill_tps_used`、`q27:prefill_tps_raw` 是同一組數字（raw 為 0 表示尚未實測）。限制只是防止明顯失真，根本修正應在引擎端於預填結束時同步。
+還原決策用的重算時間 = token 數 ÷ 預填速度。預填速度是由每個預填 chunk 的牆鐘時間實測（`measure_prefill`，平滑係數 0.2），但 `prompt_chunks` 只在每個 chunk 開始前同步 GPU，最後一個 chunk 之後（以及 `chunk`、`save_checkpoint` 裡）沒有找到同步，所以一次引擎呼叫可能在 GPU 做完前就返回，牆鐘時間偏短、實測偏高（實機看過 150,000 tok/s，這個 27B 模型在單張 RTX 5090 上實際約 5 到 20K tok/s）。因此決策用的速度限制在預設值的 0.25 到 2 倍之間（`PREFILL_TPS_CLAMP`，即 2,000 到 16,000 tok/s），未實測時用預設 8,000 tok/s。`prefill_tps` 仍是原始實測值；還原決策的記錄（`not_worth_loading` 的 `last`）同時保存 `prefill_tps`（實際使用）與 `prefill_tps_raw`（原始）。狀態頁「還原決策」顯示「預填速度 X tok/s」，原始值與使用值相差超過 20% 時加註「（實測 Y，已限制範圍）」。`/metrics` 的 `q27:prefill_tps_used`、`q27:prefill_tps_raw` 是同一組數字（raw 為 0 表示尚未實測）。限制只是防止明顯失真，根本修正應在引擎端於預填結束時同步。
 
 ## WSL2 注意事項
 
