@@ -250,6 +250,8 @@ class Seq:
         self.restore_outcome = None  # the last restore decision for it (RESTORE_OUTCOMES / RESTORE_NONE_OUTCOMES; the trace's req.restore)
         self.head = None             # the chained hashes of its first 16 blocks (begin; request_trace.head_hashes; the zero-hit view)
         self.restore_tier = None     # the tier of the entry that decision was about ("ram" / "ssd"; None: no entry)
+        self.restore_match = None    # tokens the matched spilled entry covers (its "pos"; None: no match): the zero-hit view's test
+        self.restore_est = None      # {"est_load_s", "est_recompute_s"} of a match judged not worth loading (else None)
         self.no_sync = False     # recompute chosen over loading: prefix_begin must not promote a spilled match itself
         self.computed = 0        # prompt tokens prefilled (not restored from the cache)
         self.prefill_s = self.decode_s = 0.0  # time in its prefill turns / decode turns (a batched turn counts for each)
@@ -916,6 +918,7 @@ class Scheduler:
                 self.note_restore("none", "no_match", s)
                 return False
             tier = "ssd" if m.get("on_disk") else "ram"
+            s.restore_match = m.get("pos")
             self.note_restore(tier, "matched")
             rec = self.restores.get(m["id"])
             if rec is not None:  # (another request already waits for this entry; a late one is still loading: not waited for)
@@ -983,6 +986,8 @@ class Scheduler:
             if self.restore_not_worth is None:
                 self.restore_not_worth = {}
             load, recompute = self.est_load_s(m), self.est_recompute_s(m["pos"])
+            if s is not None:
+                s.restore_est = {"est_load_s": round(load, 4), "est_recompute_s": round(recompute, 4)}
             w = self.restore_not_worth.setdefault(tier, {"n": 0, "bytes": 0, "load_s": 0.0, "recompute_s": 0.0, "last": None})
             w["n"] += 1
             w["bytes"] += int(m["bytes"])
@@ -1533,7 +1538,8 @@ class Scheduler:
             self.send("start", s.rid, {"cached": cached, "zh": {  # (the live zero-hit view, stats.py: at begin, as the trace's req)
                 "agent": s.agent_id or s.agent, "begun": s.begun, "prompt_tokens": len(s.prompt), "cached": cached,
                 "h0": s.head[0] if s.head else None, "h15": s.head[15] if s.head and len(s.head) >= 16 else None,
-                "restore": s.restore_outcome, "restore_tier": s.restore_tier}})
+                "restore": s.restore_outcome, "restore_tier": s.restore_tier, "restore_pos": s.restore_match,
+                **(s.restore_est or {})}})
         else:  # (after a preemption or a forced output)
             log(f"{s.rid}: resumed at {len(s.eng_ids)} tokens, {cached} restored from the prefix cache")
         if s.images:

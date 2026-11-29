@@ -3,6 +3,7 @@ finish fields are checked on a real Scheduler with a fake engine (test_request_t
 
 import array
 import http.client
+import json
 import pathlib
 import shutil
 import subprocess
@@ -30,11 +31,11 @@ LONG2 = LONG[:4096] + [IM] + list(range(9000, 9100))  # shares the first 4096 to
 SHORT = [IM] + list(range(100, 300))
 
 
-def zh_of(prompt, agent, begun, cached=0, restore=None, tier=None):
+def zh_of(prompt, agent, begun, cached=0, restore=None, tier=None, pos=None, est=None):
     """The worker's "zh" info for a request with this prompt, as begin() builds it (the head hashes of its prompt)."""
     h = rt.head_hashes(array.array("i", prompt).tobytes())
     return {"agent": agent, "begun": begun, "prompt_tokens": len(prompt), "cached": cached, "h0": h[0] if h else None,
-            "h15": h[15] if len(h) >= 16 else None, "restore": restore, "restore_tier": tier}
+            "h15": h[15] if len(h) >= 16 else None, "restore": restore, "restore_tier": tier, "restore_pos": pos, **(est or {})}
 
 
 @pytest.fixture
@@ -123,7 +124,8 @@ def test_recent_entries_have_the_documented_fields(base, live):
     observe(live, LONG, "a", 1000.0)
     import json
     e = json.loads(get(base, "/admin/zero_hits")[1])["recent"][0]
-    assert set(e) == {"ts", "agent", "prompt_tokens", "reason", "gap_s", "earlier_age_s", "restore", "restore_tier"}
+    assert set(e) == {"ts", "agent", "prompt_tokens", "reason", "gap_s", "earlier_age_s", "restore", "restore_tier", "restore_pos",
+                      "est_load_s", "est_recompute_s"}
     assert e["prompt_tokens"] == len(LONG) and e["agent"] == "a"
 
 
@@ -258,3 +260,68 @@ def test_the_status_page_has_the_card_and_its_script_parses(tmp_path):
     f.write_text(max(scripts, key=len), encoding="utf-8")
     r = subprocess.run(["node", "--check", str(f)], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
+
+
+# ------------------------------------------------------------------ restore_declined: the engine found the entry and did not use it
+
+def test_a_declined_restore_is_restore_declined_in_the_view_and_its_recent_entry(live):
+    stats.zero_hit_start(zh_of(LONG, "a/s1", 1000.0, restore="not_worth_loading", tier="ssd", pos=len(LONG)))
+    stats.zero_hit_start(zh_of(LONG2, "b/s1", 1001.0, restore="no_kv_room", tier="ram", pos=len(LONG2)))
+    snap = live.snapshot(now=1002.0)
+    assert snap["totals"]["restore_declined"] == {"count": 2, "tokens": len(LONG) + len(LONG2)}
+    assert snap["totals"]["window_start"]["count"] == 0      # the engine's evidence beats the window start
+    e = snap["recent"][0]
+    assert e["reason"] == "restore_declined" and e["restore"] == "not_worth_loading" and e["restore_tier"] == "ssd"
+    assert e["restore_pos"] == len(LONG) and e["est_load_s"] is None   # (no numbers sent: none in this message)
+
+
+def test_the_decision_numbers_and_the_match_length_reach_the_recent_entry(live):
+    stats.zero_hit_start(zh_of(LONG, "a/s1", 1000.0, restore="not_worth_loading", tier="ssd", pos=len(LONG),
+                               est={"est_load_s": 0.18, "est_recompute_s": 0.001}))
+    e = live.snapshot(now=1001.0)["recent"][0]
+    assert (e["restore_pos"], e["est_load_s"], e["est_recompute_s"]) == (len(LONG), 0.18, 0.001)
+
+
+def test_a_small_declined_match_is_not_restore_declined(live):
+    """The real case: a 704-token SSD match the engine rightly declined: it falls to the normal order (here: window_start)."""
+    stats.zero_hit_start(zh_of(LONG, "a", 1000.0, restore="not_worth_loading", tier="ssd", pos=704))
+    stats.zero_hit_start(zh_of(LONG2, "a", 1001.0, restore="not_worth_loading", tier="ssd", pos=None))
+    snap = live.snapshot(now=1002.0)
+    assert snap["totals"]["restore_declined"]["count"] == 0
+    assert snap["totals"]["evicted_or_missed"]["count"] == 1   # LONG2 shares LONG's prefix; the unknown-length one is not declined
+
+
+def test_no_match_and_a_success_are_not_restore_declined(live):
+    stats.zero_hit_start(zh_of(LONG, "a", 1000.0, restore="no_match", tier="ssd", pos=len(LONG)))
+    stats.zero_hit_start(zh_of(LONG2, "b", 1001.0, restore="restored", tier="ram", pos=len(LONG)))
+    stats.zero_hit_start(zh_of(LONG, "c", 1002.0, restore="not_worth_loading", tier=None))
+    assert live.snapshot(now=1003.0)["totals"]["restore_declined"]["count"] == 0
+
+
+def test_metrics_count_the_restore_declined_reason(base, engine_stub, live):
+    stats.zero_hit_start(zh_of(LONG, "a", 1000.0, restore="not_worth_loading", tier="ssd", pos=len(LONG)))
+    text = get(base, "/metrics")[1].decode()
+    assert 'q27:zero_hit_requests_total{reason="restore_declined"} 1' in text
+    assert f'q27:zero_hit_tokens_total{{reason="restore_declined"}} {len(LONG)}' in text
+
+
+def test_the_json_lists_restore_declined_first(base, live):
+    stats.zero_hit_start(zh_of(LONG, "a", 1000.0, restore="chunk_missing", tier="ssd", pos=len(LONG)))
+    j = json.loads(get(base, "/admin/zero_hits")[1])
+    assert list(j["totals"])[0] == "restore_declined" and j["totals"]["restore_declined"]["count"] == 1
+
+
+def test_the_status_card_shows_restore_declined_first_with_its_explanation():
+    html = (HERE.parents[1] / "ui" / "index.html").read_text(encoding="utf-8")
+    assert html.index('["restore_declined"') < html.index('["first_seen"')
+    assert "找到存檔但沒載入：引擎在 RAM／SSD 找到符合的存檔（>= 4096 token），卻判定不值得載入或沒空間（看還原結果）" in html
+
+
+def test_every_engine_restore_outcome_is_classified_on_purpose():
+    """Each name the engine can report is either declined (restore_declined) or deliberately not: a new outcome name fails here
+    until someone decides which it is (tools/zero_hit.py DECLINED)."""
+    import worker
+    not_declined = {"matched", "started", "joined", "restored", "sync_restored", "no_match", "not_checked"}
+    names = set(worker.RESTORE_OUTCOMES) | set(worker.RESTORE_NONE_OUTCOMES)
+    assert zero_hit.DECLINED <= names
+    assert names == set(zero_hit.DECLINED) | not_declined, sorted(names ^ (set(zero_hit.DECLINED) | not_declined))

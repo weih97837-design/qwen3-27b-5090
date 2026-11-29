@@ -26,12 +26,12 @@ D = A[:256] + ids(4, 5744)             # shares only the first block with A
 E = ids(5, 5000)                       # nothing in common
 
 
-def rec(ts, agent, prompt, cached=0, restore=None, tier=None):
+def rec(ts, agent, prompt, cached=0, restore=None, tier=None, pos=None):
     """A normalized record as from_req makes it, from the prompt's real chain."""
     b = rt.block_chain(prompt)[0]
     return {"ts": float(ts), "agent": agent, "prompt_tokens": len(prompt), "cached": cached,
             "h0": b[0] if b else None, "h15": b[zh.PREFIX_BLOCKS - 1] if len(b) >= zh.PREFIX_BLOCKS else None,
-            "restore": restore, "restore_tier": tier}
+            "restore": restore, "restore_tier": tier, "restore_pos": pos}
 
 
 def reasons(records, **kw):
@@ -151,7 +151,7 @@ def test_summarize_counts_shares_medians_top_agents_and_examples():
     z = zh.summarize(recs, window_start=0)
     assert z["requests"] == 6 and z["zero_hit"] == 5 and z["long"] == 6 and z["zero_hit_share"] == 5 / 6
     got = {r: z["reasons"][r]["count"] for r in zh.REASONS}
-    assert got == {"window_start": 1, "evicted_or_missed": 1, "diverged_early": 1, "first_seen": 1,
+    assert got == {"restore_declined": 0, "window_start": 1, "evicted_or_missed": 1, "diverged_early": 1, "first_seen": 1,
                    "agent_returned_after_gap": 1, "other": 0}
     assert z["reasons"]["evicted_or_missed"]["median_prompt"] == 6000
     assert z["reasons"]["evicted_or_missed"]["agents"] == [("a", 1)]
@@ -278,5 +278,100 @@ def test_from_head_maps_the_engine_start_fields():
            "restore_tier": "none"}
     r = zh.from_head(zh_)
     assert r == {"ts": 12.5, "agent": "a/s1", "prompt_tokens": 5000, "cached": 0, "h0": "x", "h15": "y", "restore": "no_match",
-                 "restore_tier": "none"}
+                 "restore_tier": "none", "restore_pos": None, "est_load_s": None, "est_recompute_s": None}
+    zh_.update(restore="not_worth_loading", restore_tier="ssd", restore_pos=704, est_load_s=0.18, est_recompute_s=0.001)
+    assert {k: zh.from_head(zh_)[k] for k in ("restore_pos", "est_load_s", "est_recompute_s")} == {
+        "restore_pos": 704, "est_load_s": 0.18, "est_recompute_s": 0.001}
     assert zh.from_head({"agent": "a", "begun": 1.0})["h15"] is None   # (a short prompt has no 16th block)
+
+
+# ------------------------------------------------------------------ restore_declined: the engine found the entry and did not use it
+
+def test_restore_declined_on_ssd_not_worth_loading_beats_the_history_guess():
+    c = zh.Classifier(window_start=0)
+    c.feed(rec(1000, "a", A))
+    r = c.feed(rec(1100, "a", B, restore="not_worth_loading", tier="ssd", pos=6000))   # would be evicted_or_missed by the prefix
+    assert r == {"reason": "restore_declined", "gap_s": 100.0, "earlier_age_s": None}
+
+
+def test_restore_declined_on_ram_no_kv_room_for_a_new_agent_and_prefix():
+    c = zh.Classifier(window_start=0)
+    assert c.feed(rec(1000, "z", E, restore="no_kv_room", tier="ram", pos=6000)) == {"reason": "restore_declined", "gap_s": None,
+                                                                          "earlier_age_s": None}
+
+
+def test_restore_declined_also_in_the_window_start():
+    c = zh.Classifier(window_start=0)
+    assert c.feed(rec(10, "z", E, restore="not_worth_loading", tier="ssd", pos=6000))["reason"] == "restore_declined"
+
+
+def test_restore_declined_beats_agent_returned_after_gap():
+    c = zh.Classifier(window_start=0)
+    c.feed(rec(1000, "a", A))
+    assert c.feed(rec(9000, "a", B, restore="spill_room_refused", tier="ram", pos=6000))["reason"] == "restore_declined"
+
+
+def test_no_match_or_no_tier_or_a_success_is_not_restore_declined():
+    c = zh.Classifier(window_start=0)
+    # (each with its own prompt, so that none of them is a shared-prefix case)
+    assert c.feed(rec(1000, "z", ids(201, 5000), restore="no_match", tier="ssd", pos=6000))["reason"] == "first_seen"
+    assert c.feed(rec(1001, "y", ids(202, 5000), restore="not_worth_loading", tier=None))["reason"] == "first_seen"  # no tier
+    assert c.feed(rec(1002, "x", ids(203, 5000), restore="restored", tier="ssd", pos=6000))["reason"] == "first_seen"          # used
+    assert c.feed(rec(1003, "w", ids(204, 5000), restore="started", tier="ssd", pos=6000))["reason"] == "first_seen"           # in progress
+    assert c.feed(rec(1004, "v", ids(205, 5000), restore="not_checked", tier="none"))["reason"] == "first_seen"
+
+
+def test_a_declined_request_is_still_history_for_the_next_ones():
+    c = zh.Classifier(window_start=0)
+    assert c.feed(rec(1000, "a", A, restore="not_worth_loading", tier="ssd", pos=6000))["reason"] == "restore_declined"
+    assert c.feed(rec(1001, "a", B))["reason"] == "evicted_or_missed"    # shares A's 4096 tokens: A is in the history
+
+
+def test_the_offline_summary_counts_and_examples_restore_declined():
+    recs = [rec(1000, "a", A), rec(1100, "a", B, restore="not_worth_loading", tier="ssd", pos=6000),
+            rec(1200, "b", E, restore="no_kv_room", tier="ram", pos=6000)]
+    z = zh.summarize(recs, window_start=0)
+    assert z["reasons"]["restore_declined"]["count"] == 2
+    assert z["reasons"]["restore_declined"]["restore"] == {"ssd not_worth_loading": 1, "ram no_kv_room": 1}
+    ex = z["examples"]["restore_declined"]
+    assert [(x["agent"], x["restore_tier"], x["restore"]) for x in ex] == [("a", "ssd", "not_worth_loading"),
+                                                                       ("b", "ram", "no_kv_room")]
+    assert list(z["reasons"])[0] == "restore_declined"
+
+
+def test_trace_summary_renders_the_restore_declined_line(tmp_path, capsys):
+    import json
+    import trace_summary
+
+    def line(ts, t, **kw):
+        return json.dumps({"t": t, "ts": ts, **kw}, separators=(",", ":"))
+    rows = [line(0, "hdr", version=1),
+            line(10, "req", rid="r1", agent="a/s1", prompt_tokens=len(A), cached=0, reusable=0, blocks=rt.block_chain(A)[0],
+                 restore="not_worth_loading", restore_tier="ssd", restore_pos=len(A))]
+    p = tmp_path / "trace-y.jsonl"
+    p.write_text("\n".join(rows) + "\n")
+    assert trace_summary.main([str(p)]) == 0
+    out = capsys.readouterr().out
+    assert "restore_declined: 找到存檔" in out and "ssd not_worth_loading: 1" in out
+
+
+def test_a_small_declined_match_falls_through_to_the_normal_order():
+    """The real case: an SSD entry of 704 tokens that the engine rightly declined (load 0.18 s, recompute 0.00 s)."""
+    c = zh.Classifier(window_start=0)
+    c.feed(rec(1000, "a", A))
+    assert c.feed(rec(1100, "a", B, restore="not_worth_loading", tier="ssd", pos=704))["reason"] == "evicted_or_missed"
+    c2 = zh.Classifier(window_start=0)
+    c2.feed(rec(1000, "a", A))
+    assert c2.feed(rec(1100, "a", C, restore="not_worth_loading", tier="ssd", pos=704))["reason"] == "diverged_early"
+
+
+def test_the_match_length_boundary_is_4096():
+    c = zh.Classifier(window_start=0)
+    assert c.feed(rec(1000, "a", E, restore="not_worth_loading", tier="ssd", pos=4095))["reason"] == "first_seen"
+    assert c.feed(rec(1001, "b", ids(206, 5000), restore="not_worth_loading", tier="ssd", pos=4096))["reason"] == "restore_declined"
+
+
+def test_an_unknown_match_length_is_not_restore_declined():
+    c = zh.Classifier(window_start=0)
+    assert c.feed(rec(1000, "a", E, restore="not_worth_loading", tier="ssd", pos=None))["reason"] == "first_seen"
+    assert c.feed(rec(1001, "b", ids(207, 5000), restore="not_worth_loading", tier="ssd", pos=True))["reason"] == "first_seen"

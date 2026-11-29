@@ -269,3 +269,17 @@ def test_metrics_have_the_speed_counters_only_from_an_engine_that_reports_them()
     s2.client_metrics = lambda: {}
     m2 = s2.metrics()
     assert "q27:ssd_read_bytes_total" not in m2 and "q27:h2d_seconds_total" not in m2
+
+
+def test_the_match_length_and_the_decision_numbers_reach_the_start_fields():
+    """The zero-hit view's test (tools/zero_hit.py restore_declined): the request keeps its matched length (restore_pos) and, for a
+    not_worth_loading match, its estimated load / recompute seconds; the start message's zh carries them (worker.py begin)."""
+    s, a = run(Eng(match=ram_match(pos=1_000, nbytes=3 * GB, on_disk=True), begin=1))
+    assert a.restore_match == 1_000 and a.restore_outcome == "not_worth_loading"
+    assert a.restore_est == {"est_load_s": round(3 * GB / worker.RESTORE_BW_SSD + worker.RESTORE_OVERHEAD_S, 4),
+                             "est_recompute_s": round(1_000 / worker.PREFILL_TPS_DEFAULT, 4)}
+
+
+def test_a_request_with_no_match_has_no_match_length():
+    s, a = run(Eng(match=None, begin=1))
+    assert a.restore_match is None and a.restore_est is None
