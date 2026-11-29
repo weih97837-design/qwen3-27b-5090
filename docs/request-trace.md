@@ -69,6 +69,7 @@ ZERO_HIT_STATS=0                 # 關閉即時的零命中視圖（/admin/zero_
 | `blocks` | 提示詞每 256 token 一塊（只含完整區塊）的鏈式雜湊，見下 |
 
 `done`：請求結束。`ts`、`rid`、`reason`（`stop` / `length` / `cancelled` / `error`…）、`output_tokens`、`ttft_s`、`prefill_s`、`computed_tokens`（實際預填的 token）、`preempted`（被搶佔次數）、`total_tokens`（提示詞＋輸出）、`end_blocks`：（提示詞＋輸出）中位於「提示詞最後一個完整區塊之後」的區塊雜湊，也就是結尾檢查點涵蓋的部分。未開始的請求 `end_blocks` 為空。
+解碼欄位（解碼輪次的計數；`tools/trace_summary.py` 的「預填期間解碼速度」一節使用）：`decode_s`（解碼輪次的牆鐘秒數，即 `decode_s` 於 info 中的值）、`decode_tokens`（解碼輪次產生的 token；第一個 token 來自預填，不計入）、`decode_tokens_in_prefill`（其中在有預填進行時產生的）、`decode_s_in_prefill`（那些輪次的秒數）、`decode_wait_in_prefill_s`（預填進行期間，此請求兩輪之間等待的秒數）。沒有這些欄位的舊追蹤檔沒有此項資料。
 
 `snap`：有請求在處理時，約每 10 秒一筆（沿用狀態頁的快照節奏，沒有額外計時器）。`ts`、`running`、`waiting`、`kv_free_pages`、`kv_checkpoint_only_pages`、`kv_pool_pages`、`checkpoints`（使用中的檢查點槽），以及累計值 `q27:prefix_cache_evictions_total`、`q27:tier_spilled`、`q27:tier_restored`、`q27:tier_dropped`、`q27:tier_written`（沒有分層快取時省略後四者）。
 

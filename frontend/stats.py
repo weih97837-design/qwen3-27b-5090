@@ -443,7 +443,7 @@ ENGINE_TIME_WINDOW_S = 60.0   # the recent window of the engine time split (å¼•æ
 
 def engine_time_block(hist, window=ENGINE_TIME_WINDOW_S):
     """The engine time split from the worker's cumulative seconds per kind (snapshot["engine_time"]: wall + seconds).
-    hist: (wall, seconds, prefilled, generated) per snapshot, oldest first. Shares are of the engine's own wall time, so
+    hist: (wall, seconds, prefilled, generated, decode) per snapshot, oldest first (decode: worker decode_counters, or {}). Shares are of the engine's own wall time, so
     they sum to 1: "recent" over the last window seconds (at least the last two snapshots), "total" since the engine
     started. None before a snapshot carries it (an older engine: the UI hides the card)."""
     if not hist:
@@ -462,9 +462,31 @@ def engine_time_block(hist, window=ENGINE_TIME_WINDOW_S):
         sec = {k: max(0.0, b[1][k] - a[1].get(k, 0.0)) for k in b[1]}
         total = sum(sec.values()) or 1.0
         return {"wall": wall, "seconds": sec, "share": {k: v / total for k, v in sec.items()},
-                "prefill_tokens": max(0, b[2] - a[2]), "decode_tokens": max(0, b[3] - a[3])}
-    zero = (0.0, {}, 0, 0)
+                "prefill_tokens": max(0, b[2] - a[2]), "decode_tokens": max(0, b[3] - a[3]),
+                "decode": decode_speeds({k: max(0.0, b[4].get(k, 0.0) - a[4].get(k, 0.0)) for k in DECODE_KEYS})}
+    zero = (0.0, {}, 0, 0, {})
     return {"window_s": window, "recent": part(first, last) if first is not last else None, "total": part(zero, last)}
+
+
+DECODE_KEYS = tuple(f"{k}_{p}" for k in ("tokens", "seconds", "stream_seconds") for p in ("0", "1")) + ("wait_1",)
+
+
+def decode_speeds(d):
+    """Per-stream decode speeds from the window's decode counters (worker Scheduler.count_decode). "during" = turns while a
+    prefill was active, "solo" = the others. per_stream_tps = tokens / stream-seconds (one stream's speed in its decode turns);
+    wait_tps counts the wait of the streams for their next turn too (tokens / (stream-seconds + wait)); streams = the average
+    number of streams decoding together during the prefill; None where there is no data. ratio = during / solo (percent)."""
+    def one(p):
+        tok, st = d[f"tokens_{p}"], d[f"stream_seconds_{p}"]
+        wait = d["wait_1"] if p == "1" else 0.0
+        return {"tokens": tok, "seconds": d[f"seconds_{p}"], "stream_seconds": st, "wait_s": wait,
+                "per_stream_tps": tok / st if st > 0 else None,
+                "wait_tps": tok / (st + wait) if st + wait > 0 else None,
+                "streams": st / d[f"seconds_{p}"] if d[f"seconds_{p}"] > 0 else None}
+    during, solo = one("1"), one("0")
+    ratio = (during["per_stream_tps"] / solo["per_stream_tps"] * 100
+             if during["per_stream_tps"] is not None and solo["per_stream_tps"] else None)
+    return {"during": during, "solo": solo, "ratio_pct": ratio}
 
 
 class Hub:
@@ -562,7 +584,8 @@ class Hub:
             if et:
                 if self.engine_hist and et["wall"] < self.engine_hist[-1][0]:  # (a new engine: its counters start again)
                     self.engine_hist.clear()
-                self.engine_hist.append((et["wall"], et["seconds"], snap.get("prefilled", 0), snap.get("generated", 0)))
+                self.engine_hist.append((et["wall"], et["seconds"], snap.get("prefilled", 0), snap.get("generated", 0),
+                                         et.get("decode") or {}))
                 while len(self.engine_hist) > 2 and et["wall"] - self.engine_hist[1][0] > 2 * ENGINE_TIME_WINDOW_S:
                     self.engine_hist.popleft()
             prev = self.snap

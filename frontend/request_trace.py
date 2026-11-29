@@ -225,7 +225,12 @@ class Recorder:
             self.emit({"t": "done", "ts": time.time(), "rid": s.rid, "reason": reason, "output_tokens": len(s.out),
                        "ttft_s": round(s.first_token - s.arrival, 4) if s.first_token else None,
                        "prefill_s": round(s.prefill_s, 4), "computed_tokens": s.computed, "preempted": s.preempted,
-                       "total_tokens": len(s.prompt) + len(s.out), "end_blocks": end})
+                       "total_tokens": len(s.prompt) + len(s.out), "end_blocks": end,
+                       # decode during a prefill (docs/request-trace.md "done"; tools/trace_summary.py 預填期間解碼速度)
+                       "decode_s": round(getattr(s, "decode_s", 0.0), 4), "decode_tokens": getattr(s, "decode_tokens", 0),
+                       "decode_tokens_in_prefill": getattr(s, "decode_tokens_in_prefill", 0),
+                       "decode_s_in_prefill": round(getattr(s, "decode_s_in_prefill", 0.0), 4),
+                       "decode_wait_in_prefill_s": round(getattr(s, "decode_wait_in_prefill_s", 0.0), 4)})
         except Exception as e:  # noqa: BLE001
             self.disable(e)
 

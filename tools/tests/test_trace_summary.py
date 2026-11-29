@@ -105,3 +105,31 @@ def test_restore_decisions_line():
     assert s["restore_decisions"] == {"ssd not_worth_loading": 2, "none no_match": 1, "ram restored": 1}
     assert "restore decisions (tier outcome: requests): ssd not_worth_loading: 2  none no_match: 1  ram restored: 1" in ts.render(s)
     assert "restore_decisions" not in ts.summarize([req(0, "a", 1, 0, 0)])  # (a trace written before the fields)
+
+
+def done(decode_tokens, decode_s, tip=0, dsp=0.0, wait=0.0):
+    return {"t": "done", "rid": "r", "decode_tokens": decode_tokens, "decode_s": decode_s, "decode_tokens_in_prefill": tip,
+            "decode_s_in_prefill": dsp, "decode_wait_in_prefill_s": wait}
+
+
+def test_decode_prefill_section_only_with_the_fields():
+    assert ts.decode_prefill_stats([{"t": "done", "rid": "old"}]) is None
+    reqs = [req(1.0, "a", 10, 0, 0)]
+    assert "decode_prefill" not in ts.summarize(reqs, [{"t": "done", "rid": "old"}])
+    assert "預填期間解碼速度" not in ts.render(ts.summarize(reqs, [{"t": "done", "rid": "old"}]))
+
+
+def test_decode_prefill_section_rates_and_slowdown():
+    dones = [
+        done(100, 10.0),                              # no prefill: 10 tok/s
+        done(100, 10.0, tip=20, dsp=4.0, wait=0.0),  # during 5 tok/s; solo 80 / 6 s = 13.3: 5 < 6.67, a slowdown
+        done(100, 10.0, tip=20, dsp=2.0, wait=2.0),  # during 10 tok/s, 5 incl. wait; solo 80 / 8 = 10: 5 is not below 5
+        done(50, 5.0, tip=0, dsp=0.0),               # no prefill only
+    ]
+    d = ts.decode_prefill_stats(dones)
+    assert d["requests"] == 4 and d["during_prefill"]["n"] == 2 and d["no_prefill"]["n"] == 4
+    assert abs(d["during_prefill"]["median"] - (5.0 + 10.0) / 2) < 1e-9
+    assert d["incl_wait"]["n"] == 2 and abs(d["incl_wait"]["median"] - (5.0 + 5.0) / 2) < 1e-9
+    assert d["slowdown_judged"] == 2 and d["slowdown_share"] == 0.5
+    out = ts.render(ts.summarize([req(1.0, "a", 10, 0, 0)], dones))
+    assert "預填期間解碼速度" in out and "> 50% slowdown" in out and "50.0% of 2" in out
