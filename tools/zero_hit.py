@@ -22,6 +22,14 @@ Prefixes are compared with the chained block hashes (request_trace.block_chain, 
 is the same as its PREFIX_BLOCKS-th chain hash being equal, because each chain hash covers everything before it. Nothing else is
 needed, so a record keeps only: agent, first block hash (h0), PREFIX_BLOCKS-th block hash (h15), prompt length, cached tokens, time.
 
+Shared depth (shared_tokens): how far a zero-hit prompt agrees with its most similar earlier request, to the token position where
+they diverge (rounded down to BLOCK). The engine sends the full chain (8 bytes a block, CHAIN_BLOCKS at most) of every prompt of
+THRESHOLD tokens or more; the classifier keeps those of the last `full_cap` such requests (FULL_CAP live, OFFLINE_FULL_CAP offline) and
+compares the zero-hit one with its candidates: the same agent's last CAND_AGENT and up to CAND_H0 requests with the same first block.
+The longest common prefix wins; a tie goes to the same agent, then to the more recent one. Chains are chained hashes, so "block k
+equal" means "the first k blocks equal" and the common prefix is found by binary search (common_blocks). A record without a chain
+(an old trace, a short prompt) gets None for these fields.
+
 Memory and time per request are bounded: the classifier keeps the last `cap` requests (hashes only), one last-seen time per agent
 (LRU, agent_cap), and is O(1) per request. A request whose earlier sharing request left that window is classified without it.
 """
@@ -47,6 +55,12 @@ DECLINED = frozenset(("not_worth_loading", "no_kv_room", "spill_room_refused", "
                       "begin_refused", "lookup_failed", "failed", "timed_out"))
 TIERS = ("ram", "ssd")
 REASONS = ("restore_declined", "first_seen", "agent_returned_after_gap", "diverged_early", "evicted_or_missed", "other", "window_start")
+CHAIN_BLOCKS = 1024              # the chain kept per request (request_trace.CHAIN_BLOCKS: 262,144 tokens)
+FULL_CAP = 512                   # live: the requests with a full chain kept for the shared-depth search (about 3 KB each)
+OFFLINE_FULL_CAP = 2048          # trace_summary: the same, over a whole trace
+CAND_AGENT = 8                   # the same agent's last requests compared for the shared depth
+CAND_H0 = 32                     # requests with the same first block compared (the most recent)
+SHARED_NONE = {"shared_tokens": None, "shared_with": None, "shared_age_s": None, "shared_tokens_pct": None}
 OFF = ("0", "off", "false", "no", "none")  # the ZERO_HIT_STATS values that turn the live view off (as REQUEST_TRACE, any case)
 
 
@@ -59,14 +73,38 @@ def enabled(env):
 
 
 def from_req(r):
-    """The record of a trace "req" event (None for other events). Missing or short block lists give None hashes."""
+    """The record of a trace "req" event (None for other events). Missing or short block lists give None hashes; the chain ("chain",
+    packed 8 B a block) is kept only when the event has its blocks."""
     if r.get("t") != "req":
         return None
     blocks = r.get("blocks") or []
     return {"ts": float(r["ts"]), "agent": r.get("agent"), "prompt_tokens": int(r.get("prompt_tokens") or 0),
             "cached": r.get("cached"), "h0": blocks[0] if blocks else None,
             "h15": blocks[PREFIX_BLOCKS - 1] if len(blocks) >= PREFIX_BLOCKS else None,
-            "restore": r.get("restore"), "restore_tier": r.get("restore_tier"), **_extra(r)}
+            "restore": r.get("restore"), "restore_tier": r.get("restore_tier"), **_extra(r), **_chain_of(blocks)}
+
+
+def _chain_of(blocks):
+    """{"chain": packed bytes} from a trace's hex block list (the first CHAIN_BLOCKS); {} when there is none."""
+    if not blocks:
+        return {}
+    return {"chain": bytes.fromhex("".join(blocks[:CHAIN_BLOCKS]))}
+
+
+def common_blocks(a, b):
+    """The number of leading blocks two packed chains share (8 bytes a block). Chained hashes: block k equal implies blocks 0..k equal,
+    so the equal-prefix test is monotone and a binary search finds the first difference."""
+    n = min(len(a), len(b)) // 8
+    if n == 0 or a[:8] != b[:8]:
+        return 0
+    lo, hi = 1, n                       # lo blocks are known equal
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[:8 * mid] == b[:8 * mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
 
 
 def declined(rec):
@@ -97,22 +135,83 @@ def _dec(c, k):
 
 class Classifier:
     """Feed records in time order (feed returns the classification of a zero-hit request, else None; it always records the request
-    as history). window_start: the start of the window (default: the first record's ts)."""
+    as history). feed_full also returns the shared depth of a zero-hit request (a dict: shared_tokens, shared_with, shared_age_s,
+    shared_tokens_pct; None when it is not a zero-hit request). window_start: the start of the window (default: the first record's
+    ts). full_cap: the requests with a full chain kept for the shared-depth search."""
 
-    def __init__(self, window_start=None, cap=CAP, agent_cap=AGENT_CAP, gap_s=GAP_S, window_s=WINDOW_S):
+    def __init__(self, window_start=None, cap=CAP, agent_cap=AGENT_CAP, gap_s=GAP_S, window_s=WINDOW_S, full_cap=FULL_CAP):
         self.t0, self.cap, self.agent_cap, self.gap_s, self.window_s = window_start, cap, agent_cap, gap_s, window_s
         self.hist = collections.deque()                  # (agent, h0, h15) of the last `cap` requests
         self.h0 = collections.Counter()                  # h0 -> requests in hist
         self.h15 = {}                                    # h15 -> [requests in hist, last ts]
         self.pair = collections.Counter()                # (agent, h15) -> requests in hist
         self.last = collections.OrderedDict()            # agent -> ts of its last request (LRU, agent_cap)
+        # the full chains of the last `full_cap` requests with a prompt of THRESHOLD tokens or more (entries: dicts, ring order):
+        # by_agent / by_h0 hold references to the newest CAND_AGENT / CAND_H0 of them (each is the ring's oldest-first suffix, so an
+        # entry leaving the ring is always the front of its deque, when it is in one)
+        self.full_cap, self.seq = full_cap, 0
+        self.ring = collections.deque()
+        self.by_agent = {}
+        self.by_h0 = {}
 
     def feed(self, rec):
+        return self.feed_full(rec)[0]
+
+    def feed_full(self, rec):
+        """(the reason row of a zero-hit request or None, its shared depth or None): see the class doc."""
         if self.t0 is None:
             self.t0 = rec["ts"]
-        out = self._classify(rec) if rec.get("cached") == 0 and rec["prompt_tokens"] >= THRESHOLD else None
+        out = shared = None
+        if rec.get("cached") == 0 and rec["prompt_tokens"] >= THRESHOLD:
+            out = self._classify(rec)
+            if out is not None:
+                shared = self._shared(rec)
         self._add(rec)
-        return out
+        return out, shared
+
+    def _shared(self, rec):
+        """The longest common prefix of the chain with the candidates (the same agent's recent long requests and those with the same
+        first block), ties to the same agent, then to the more recent. Never raises on a record without a chain (all None)."""
+        blob = rec.get("chain")
+        if not blob or self.full_cap < 1:
+            return dict(SHARED_NONE)
+        ag = rec["agent"]
+        cands, seen = [], set()
+        for e in list(self.by_agent.get(ag, ())) + list(self.by_h0.get(blob[:8], ())):
+            if e["seq"] not in seen:
+                seen.add(e["seq"])
+                cands.append(e)
+        best, key = None, None
+        for e in cands:
+            k = (common_blocks(blob, e["chain"]), e["agent"] == ag, e["seq"])
+            if key is None or k > key:
+                best, key = e, k
+        n = key[0] if key else 0
+        p = rec["prompt_tokens"]
+        if not n:
+            return {"shared_tokens": 0, "shared_with": "none", "shared_age_s": None, "shared_tokens_pct": 0.0 if p else None}
+        shared = n * BLOCK
+        return {"shared_tokens": shared, "shared_with": "same_agent" if best["agent"] == ag else "other_agent",
+                "shared_age_s": round(max(0.0, rec["ts"] - best["ts"]), 3), "shared_tokens_pct": round(shared / p, 4) if p else None}
+
+    def _add_chain(self, rec):
+        blob = rec.get("chain")
+        if not blob or rec["prompt_tokens"] < THRESHOLD or self.full_cap < 1:
+            return
+        e = {"seq": self.seq, "agent": rec["agent"], "ts": rec["ts"], "chain": blob}
+        self.seq += 1
+        self.ring.append(e)
+        self.by_agent.setdefault(rec["agent"], collections.deque(maxlen=CAND_AGENT)).append(e)
+        self.by_h0.setdefault(blob[:8], collections.deque(maxlen=CAND_H0)).append(e)
+        if len(self.ring) > self.full_cap:
+            old = self.ring.popleft()
+            for index, k in ((self.by_agent, old["agent"]), (self.by_h0, old["chain"][:8])):
+                d = index.get(k)
+                if d is not None:
+                    if d and d[0] is old:
+                        d.popleft()
+                    if not d:
+                        del index[k]
 
     def _classify(self, rec):
         ts, ag, h0, h15 = rec["ts"], rec["agent"], rec["h0"], rec["h15"]
@@ -135,6 +234,7 @@ class Classifier:
 
     def _add(self, rec):
         ts, ag, h0, h15 = rec["ts"], rec["agent"], rec["h0"], rec["h15"]
+        self._add_chain(rec)
         self.hist.append((ag, h0, h15))
         if h0 is not None:
             self.h0[h0] += 1
@@ -165,32 +265,51 @@ class Classifier:
 
 def from_head(zh):
     """The record of a request from the engine's "zh" info (frontend/worker.py, sent with "start" at begin): the agent, the begin
-    time, the prompt length, the cached tokens, its first and PREFIX_BLOCKS-th block hashes, and the restore decision."""
+    time, the prompt length, the cached tokens, its first and PREFIX_BLOCKS-th block hashes, and the restore decision. "chain" (the
+    packed full chain, bytes) only when the engine sent one (a prompt of THRESHOLD tokens or more)."""
+    chain = zh.get("chain")
     return {"ts": zh["begun"], "agent": zh["agent"], "prompt_tokens": int(zh.get("prompt_tokens") or 0), "cached": zh.get("cached"),
             "h0": zh.get("h0"), "h15": zh.get("h15"), "restore": zh.get("restore"), "restore_tier": zh.get("restore_tier"),
-            **_extra(zh)}
+            **_extra(zh), **({"chain": bytes(chain)} if isinstance(chain, (bytes, bytearray)) and chain else {})}
+
+
+SAVABLE = ("restore_declined", "evicted_or_missed")  # the reasons whose shared depth is tokens a checkpoint there could have saved
+
+
+def shared_summary(counter, reason, savable):
+    """The per-reason shared-depth numbers: the median shared_tokens (None when none is known) and, for SAVABLE reasons, the sum of
+    shared_tokens (savable_tokens; None for the others)."""
+    return {"median_shared_tokens": median_of(counter), "savable_tokens": savable if reason in SAVABLE else None}
 
 
 class Live:
     """The server's rolling view: counts per reason since `since_ts`, the last RING zero-hit requests, the agents with most zero-hit
-    requests. Thread-safe (the stats reader thread writes, HTTP handler threads read). Stores no prompt text."""
+    requests, and the shared depth per reason. Thread-safe (the stats reader thread writes, HTTP handler threads read). Stores no
+    prompt text."""
 
-    def __init__(self, since_ts, cap=CAP, ring=RING):
+    def __init__(self, since_ts, cap=CAP, ring=RING, full_cap=FULL_CAP):
         self.lock = threading.Lock()
         self.since_ts = since_ts
-        self.cls = Classifier(window_start=since_ts, cap=cap)
+        self.cls = Classifier(window_start=since_ts, cap=cap, full_cap=full_cap)
         self.totals = {r: [0, 0] for r in REASONS}       # reason -> [count, prompt tokens]
         self.recent = collections.deque(maxlen=ring)
         self.agents = collections.OrderedDict()          # agent -> [count, prompt tokens] (LRU, AGENT_CAP)
+        self.shared = {r: collections.Counter() for r in REASONS}  # reason -> shared_tokens -> count (keys <= CHAIN_BLOCKS + 1)
+        self.savable = {r: 0 for r in REASONS}           # reason -> sum of shared_tokens (SAVABLE reasons)
 
     def observe(self, rec):
         with self.lock:
-            res = self.cls.feed(rec)
+            res, sh = self.cls.feed_full(rec)
             if res is None:
                 return None
-            t = self.totals[res["reason"]]
+            r = res["reason"]
+            t = self.totals[r]
             t[0] += 1
             t[1] += rec["prompt_tokens"]
+            if sh["shared_tokens"] is not None:
+                self.shared[r][sh["shared_tokens"]] += 1
+                if r in SAVABLE:
+                    self.savable[r] += sh["shared_tokens"]
             a = self.agents.setdefault(rec["agent"], [0, 0])
             a[0] += 1
             a[1] += rec["prompt_tokens"]
@@ -198,16 +317,17 @@ class Live:
             if len(self.agents) > AGENT_CAP:
                 self.agents.popitem(last=False)
             self.recent.append({"ts": rec["ts"], "agent": rec["agent"], "prompt_tokens": rec["prompt_tokens"], **res,
-                                "restore": rec["restore"], "restore_tier": rec["restore_tier"], **_extra(rec)})
+                                "restore": rec["restore"], "restore_tier": rec["restore_tier"], **_extra(rec), **sh})
             return res
 
     def snapshot(self, since=None, now=0.0):
         with self.lock:
             recent = [dict(e) for e in self.recent if since is None or e["ts"] > since]
             totals = {r: {"count": c, "tokens": t} for r, (c, t) in self.totals.items()}
+            shared = {r: shared_summary(self.shared[r], r, self.savable[r]) for r in REASONS}
             top = sorted(self.agents.items(), key=lambda kv: (-kv[1][0], kv[0]))[:TOP_AGENTS]
         return {"window_s": round(max(0.0, now - self.since_ts), 1), "since_ts": self.since_ts, "threshold_tokens": THRESHOLD,
-                "totals": totals, "recent": recent,
+                "totals": totals, "shared": shared, "recent": recent,
                 "agents_top": [{"agent": a, "count": c, "tokens": t} for a, (c, t) in top]}
 
     def metrics(self):
@@ -235,13 +355,14 @@ def median_of(counter):
         seen += c
 
 
-def summarize(records, window_start=None, cap=OFFLINE_CAP):
+def summarize(records, window_start=None, cap=OFFLINE_CAP, full_cap=OFFLINE_FULL_CAP):
     """The offline summary of normalized records (from_req) in time order: per reason count, share of the zero-hit requests, prompt
     tokens, median prompt length, the top agents, the restore decisions, and up to EXAMPLES examples of the restore_declined,
     evicted_or_missed and agent_returned_after_gap ones (numbers and ids only)."""
-    cls = Classifier(window_start=window_start, cap=cap)
+    cls = Classifier(window_start=window_start, cap=cap, full_cap=full_cap)
     st = {r: {"count": 0, "tokens": 0, "lengths": collections.Counter(), "agents": collections.Counter(),
-              "restore": collections.Counter(), "over_gap": 0, "big": 0} for r in REASONS}
+              "restore": collections.Counter(), "over_gap": 0, "big": 0, "shared": collections.Counter(), "savable": 0}
+          for r in REASONS}
     examples = {"restore_declined": [], "evicted_or_missed": [], "agent_returned_after_gap": []}
     long_n = big_n = zero = zero_big = n = 0
     for rec in records:
@@ -249,7 +370,7 @@ def summarize(records, window_start=None, cap=OFFLINE_CAP):
         p = rec["prompt_tokens"]
         long_n += p >= THRESHOLD
         big_n += p >= BIG
-        res = cls.feed(rec)
+        res, sh = cls.feed_full(rec)
         if res is None:
             continue
         r = res["reason"]
@@ -265,18 +386,24 @@ def summarize(records, window_start=None, cap=OFFLINE_CAP):
         if p >= BIG:
             s["big"] += 1
             zero_big += 1
+        if sh["shared_tokens"] is not None:
+            s["shared"][sh["shared_tokens"]] += 1
+            if r in SAVABLE:
+                s["savable"] += sh["shared_tokens"]
         if r in examples and len(examples[r]) < EXAMPLES:
             examples[r].append({"ts": rec["ts"], "agent": rec["agent"], "prompt_tokens": p,
                                 "gap_s": res["earlier_age_s"] if r == "evicted_or_missed" else res["gap_s"],
                                 "restore": rec.get("restore"), "restore_tier": rec.get("restore_tier"),
-                                "restore_pos": rec.get("restore_pos")})
+                                "restore_pos": rec.get("restore_pos"), **sh})
     reasons = {}
     for r in REASONS:
         s = st[r]
         reasons[r] = {"count": s["count"], "share": s["count"] / zero if zero else None, "tokens": s["tokens"],
                       "median_prompt": median_of(s["lengths"]), "agents": s["agents"].most_common(5),
-                      "restore": dict(s["restore"].most_common()), "over_gap": s["over_gap"], "big": s["big"]}
-    return {"threshold_tokens": THRESHOLD, "big_tokens": BIG, "cap": cap, "window_start": cls.t0, "requests": n,
+                      "restore": dict(s["restore"].most_common()), "over_gap": s["over_gap"], "big": s["big"],
+                      **shared_summary(s["shared"], r, s["savable"])}
+    return {"threshold_tokens": THRESHOLD, "big_tokens": BIG, "cap": cap, "full_cap": full_cap, "window_start": cls.t0,
+            "requests": n,
             "long": long_n, "zero_hit": zero, "zero_hit_share": zero / long_n if long_n else None,
             "big": big_n, "zero_hit_big": zero_big, "zero_hit_big_share": zero_big / big_n if big_n else None,
             "reasons": reasons, "examples": examples}

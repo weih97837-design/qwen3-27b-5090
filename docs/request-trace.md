@@ -174,7 +174,7 @@ python tools/cache_sim.py trace-copy/*.jsonl --policy legacy,smart
 
 - **`restore_declined` 的邊界。** 看 `restore_tier`（`ram`／`ssd`）、`restore` 與 `restore_pos`（符合的存檔涵蓋的 token 數）：`restore_pos` < 4096（例如 704 token 的 SSD 條目，引擎判定不值得，這是對的）或未知時，不算 `restore_declined`，照常往下分類；恰為 4096 算。`none no_match`（沒有存檔）、`none not_checked`、`matched`、`started`、`joined`（還原仍在進行，請求開始時尚未定案）、`restored`、`sync_restored`（已用上，cached 會 > 0）都不算。所以 `restore_declined` 永遠不會是 `none` 的結果，也不會是成功的還原。
 - **門檻與邊界。** 4096 token 是 16 個區塊。兩個提示詞共享 4096 token 的前綴，等於它們第 16 個區塊的鏈式雜湊相同（每個鏈式雜湊涵蓋它之前的全部 token），所以只比對第 1 與第 16 個區塊。區塊內的共同前綴不足一個區塊的部分不計：共享 4095 token 不算共享 4096。恰為 4096 token 算長；恰為 600 s 不算回頭（> 600 s 才算）。
-- **比對範圍。** 離線（`tools/trace_summary.py`）比對最近 65536 個請求的雜湊；即時視圖（伺服器）比對最近 4096 個（`tools/zero_hit.py` 的 `OFFLINE_CAP`、`CAP`）。每個 agent 的上一個請求時間另有 4096 個 agent 的 LRU。更早的請求不再比對，所以它的共享會被歸為 `other` 或 `first_seen`，而不是 `evicted_or_missed`。
+- **比對範圍。** 離線（`tools/trace_summary.py`）比對最近 65536 個請求的雜湊；即時視圖（伺服器）比對最近 4096 個（`tools/zero_hit.py` 的 `OFFLINE_CAP`、`CAP`）。共用深度（下節）只比對最近 512 個長請求的完整鏈（即時，`FULL_CAP`）或 2048 個（離線，`OFFLINE_FULL_CAP`）。每個 agent 的上一個請求時間另有 4096 個 agent 的 LRU。更早的請求不再比對，所以它的共享會被歸為 `other` 或 `first_seen`，而不是 `evicted_or_missed`。
 - **引擎重啟。** 伺服器保留的歷史在引擎重啟（或 `/admin/engine` 卸載、重載）後仍在，但 RAM 裡的快取已空；SSD 分層若保留（預設開啟，見 `docs/tiered-cache.md`），部分前綴還能找回。重啟後與重啟前共享前綴卻 cached = 0 的請求多半會落在 `evicted_or_missed`：先看它的還原結果（`none no_match`、`none not_checked`），再對照引擎的啟動時間（`engine ready` 的紀錄）。這一段不一定是快取的 bug。
 - **agent 的單位是完整的 agent id（`agent/session`）。** 每日或隔夜回來但換了 session id 的 agent，會被當成全新的（`first_seen`）或被當成共享前綴的其他請求（`evicted_or_missed`），不會進入 `agent_returned_after_gap`。要看每日的 agent，請用固定的 agent id。
 - **在途的請求。** 「更早的共享請求」可能仍在進行中（還沒寫入快取），此時 cached = 0 不一定是失效。`evicted_or_missed` 的範例可以用它的 `done` 時間對照。
@@ -204,14 +204,34 @@ python tools/cache_sim.py trace-copy/*.jsonl --policy legacy,smart
 
 ### 即時視圖：端點、指標、狀態頁
 
-引擎行程在請求開始（begin，與軌跡的 `req` 事件同一時刻）時，於 `start` 訊息的 `zh` 欄位送出：agent、開始時間、prompt 長度、cached、前兩個區塊的 hash（第 1 與第 16）、還原決策。伺服器行程的 reader 依序收到這些訊息，在 `frontend/stats.py`（`zero_hit_start`）維護記憶體中的滾動狀態，所以比對順序與軌跡相同，且**與 `REQUEST_TRACE` 無關，預設開啟**；它只保存雜湊與數字，沒有提示詞。引擎在請求開始時只對前 16 個區塊算一次雜湊，每個請求多送的是兩個雜湊與幾個欄位，記憶體與 CPU 都是固定的上限。
+引擎行程在請求開始（begin，與軌跡的 `req` 事件同一時刻）時，於 `start` 訊息的 `zh` 欄位送出：agent、開始時間、prompt 長度、cached、前兩個區塊的 hash（第 1 與第 16）、還原決策；prompt >= 4096 token 時另加完整的鏈式雜湊 `chain`（每區塊 8 位元組，最多 1024 區塊，約 8 KB），供下節的共用前綴使用。伺服器行程的 reader 依序收到這些訊息，在 `frontend/stats.py`（`zero_hit_start`）維護記憶體中的滾動狀態，所以比對順序與軌跡相同，且**與 `REQUEST_TRACE` 無關，預設開啟**；它只保存雜湊與數字，沒有提示詞。引擎在請求開始時對整個 prompt 算一次鏈式雜湊（約 0.8 ms／10 萬 token、2 ms／25 萬 token，見 `frontend/request_trace.py` 的 `chain_bytes`），在引擎行程完成，伺服器不接收 token id。即時視圖保留最近 512 個長請求的鏈，約 1.6 MB（每個約 3 KB）。
 
 | 端點 | 說明 |
 |---|---|
-| `GET /admin/zero_hits[?since=<epoch 秒>]` | JSON：`window_s`（統計自伺服器啟動起的秒數）、`since_ts`、`threshold_tokens`（4096）、`totals`（每個原因的 `count` 與 `tokens`，累計）、`recent`（最近 200 筆零命中請求：`ts`、`agent`、`prompt_tokens`、`reason`、`gap_s`、`earlier_age_s`、`restore`、`restore_tier`）、`agents_top`（零命中最多的 10 個 agent）。`?since=` 只保留 `ts` 大於它的 `recent`。沒有驗證，和 `/ui` 一樣。`REQUEST_TRACE_HTTP=0` 或 `ZERO_HIT_STATS=0` 時 404 |
+| `GET /admin/zero_hits[?since=<epoch 秒>]` | JSON：`window_s`（統計自伺服器啟動起的秒數）、`since_ts`、`threshold_tokens`（4096）、`totals`（每個原因的 `count` 與 `tokens`，累計）、`shared`（每個原因的 `median_shared_tokens` 與 `savable_tokens`，見下節）、`recent`（最近 200 筆零命中請求：`ts`、`agent`、`prompt_tokens`、`reason`、`gap_s`、`earlier_age_s`、`restore`、`restore_tier`、`shared_tokens`、`shared_with`、`shared_age_s`、`shared_tokens_pct`）、`agents_top`（零命中最多的 10 個 agent）。`?since=` 只保留 `ts` 大於它的 `recent`。沒有驗證，和 `/ui` 一樣。`REQUEST_TRACE_HTTP=0` 或 `ZERO_HIT_STATS=0` 時 404 |
 | `/metrics` | `q27:zero_hit_requests_total{reason="…"}` 與 `q27:zero_hit_tokens_total{reason="…"}`，每個原因都列出（沒有就是 0），累計自伺服器啟動 |
 
-狀態頁（`/ui`）的「零命中請求」區塊：每個原因的累計筆數與一行說明、最近 10 筆（時間、agent、prompt tokens、原因、還原結果、相隔秒數）；每 10 秒更新一次。`ZERO_HIT_STATS=0` 時隱藏。
+狀態頁（`/ui`）的「零命中請求」區塊：每個原因的累計筆數與一行說明、最近 10 筆（時間、agent、prompt tokens、原因、還原結果、相隔秒數、共用前綴）；每 10 秒更新一次。`ZERO_HIT_STATS=0` 時隱藏。
+
+### 共用前綴（shared_tokens）：分岔在哪個 token
+
+每個零命中請求都記下它與「最像的前一個請求」共享的開頭長度，也就是內容開始不同的位置（分岔點）。比對的對象是：同一 agent 最近 8 個長請求，以及第一個區塊相同的最近 32 個請求。取共同前綴最長者；同樣長時取同一 agent，再取較近的。
+
+| 欄位 | 說明 |
+|---|---|
+| `shared_tokens` | 最長共同前綴的 token 數，以 256 為單位向下取整（分岔點的位置）。0：候選中沒有任何一個與它的第一個區塊相同。`null`：沒有完整鏈（舊軌跡，或 prompt < 4096 的請求） |
+| `shared_tokens_pct` | `shared_tokens / prompt_tokens`（這個請求的 prompt 中，有多大比例與前一個相同） |
+| `shared_with` | `same_agent`（最像的是同一 agent 的請求）、`other_agent`（另一個 agent 的請求）、`none`（無共用） |
+| `shared_age_s` | 那個前一個請求距今幾秒（以它開始的時間計） |
+
+離線「零命中分析」的每類另有一行：`中位數` 是該類 `shared_tokens` 的中位數；`可省` 只在 `restore_declined` 與 `evicted_or_missed` 列出，是這些請求 `shared_tokens` 的合計，即在分岔處設一個 checkpoint 大概能省下的 token 數。範例也有「共用前綴 token」一欄。
+
+怎麼讀：
+
+- **共用小（例如幾百到幾千 token，或 0）**：提示詞在很早的地方就變了，分岔點就是那個 token 位置。去看 system prompt 或工具定義在該位置的內容：時間戳、隨機 id、工具的順序、動態插入的段落都是常見原因。若大量請求的分岔點都在同一位置，那裡就是可以固定的地方（對應 `diverged_early`）。
+- **共用大，但 cached = 0（例如 117K 的請求共用 60K）**：快取沒有在那個深度留下可用的檢查點。在分岔點附近設一個 checkpoint，大約可省 `shared_tokens / prefill_tps` 秒（`prefill_tps` 見狀態頁的預填速度）。例：假設預填速度為每秒 7,500 token，60K 約 8 秒。`savable_tokens` 把這些加總，所以它是「若每個請求都有檢查點，可省的預填」的上限，不是保證。
+- **共用為 0，或 `same_agent`／`other_agent` 的結果看起來不合理**：候選只限於最近的長請求（即時 512 個、離線 2048 個），更早的相同前綴看不到，所以 0 不一定是真的沒有共用。換 session id 的同一個 agent 也會被當成其他 agent。
+- **上限**：共用深度最多 1024 區塊（262,144 token）。更長的 prompt 只比對前 262,144 token。
 
 ```
 curl -s http://HOST:8080/admin/zero_hits | python -m json.tool

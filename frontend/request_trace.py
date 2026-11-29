@@ -53,6 +53,24 @@ def block_chain(ids, prev=SEED, data=None):
     return out, prev
 
 
+CHAIN_MIN_TOKENS = 4096        # prompts at least this long send their full chain at begin (tools/zero_hit.py THRESHOLD)
+CHAIN_BLOCKS = 1024            # the chain kept per request: 1024 blocks = 262,144 tokens (tools/zero_hit.py CHAIN_BLOCKS)
+
+
+def chain_bytes(data, max_blocks=CHAIN_BLOCKS):
+    """The chained hashes of the first max_blocks full blocks of int32 bytes `data`, packed: 8 bytes per block (the first 8 bytes of
+    each block's digest, the same values as block_chain's hex list). 8 bytes x 1024 blocks = 8 KB at most; a shorter prompt, a shorter
+    blob. Equal blobs prefix-equal prompts exactly as the hex chain does."""
+    step = 4 * BLOCK
+    n = min(len(data) // step, max_blocks)
+    out = bytearray()
+    prev = SEED
+    for i in range(n):
+        prev = hashlib.blake2b(prev + data[i * step:(i + 1) * step]).digest()
+        out += prev[:8]
+    return bytes(out)
+
+
 def head_hashes(data, n=16):
     """The chained hashes of the first n full blocks of int32 bytes `data` (the first n of block_chain: n = 16 is the 4096-token
     prefix the zero-hit view compares, tools/zero_hit.py). Only that much of the prompt is hashed; the list is shorter for a

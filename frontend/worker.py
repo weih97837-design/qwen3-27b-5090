@@ -257,6 +257,7 @@ class Seq:
         self.trace_src = None    # where its async restore loaded from ("ram" / "ssd"; the request trace)
         self.restore_outcome = None  # the last restore decision for it (RESTORE_OUTCOMES / RESTORE_NONE_OUTCOMES; the trace's req.restore)
         self.head = None             # the chained hashes of its first 16 blocks (begin; request_trace.head_hashes; the zero-hit view)
+        self.chain = None            # the packed full chain (request_trace.chain_bytes) of a prompt >= CHAIN_MIN_TOKENS (begin)
         self.restore_tier = None     # the tier of the entry that decision was about ("ram" / "ssd"; None: no entry)
         self.restore_match = None    # tokens the matched spilled entry covers (its "pos"; None: no match): the zero-hit view's test
         self.restore_est = None      # {"est_load_s", "est_recompute_s"} of a match judged not worth loading (else None)
@@ -1523,7 +1524,10 @@ class Scheduler:
         s.started, s.fed = True, cached
         if s.cached is None:
             s.cached, s.begun = cached, time.time()
-            s.head = request_trace.head_hashes(s.ids_bytes())  # (the live zero-hit view: the start message carries the first 16)
+            data = s.ids_bytes()
+            s.head = request_trace.head_hashes(data)  # (the live zero-hit view: the start message carries the first 16 ...)
+            # ... and, for a long prompt, the whole chain packed (8 B a block, <= 8 KB): the shared-prefix depth (tools/zero_hit.py)
+            s.chain = request_trace.chain_bytes(data) if len(s.prompt) >= request_trace.CHAIN_MIN_TOKENS else None
             self.m["q27:prompt_tokens_total"] += len(s.prompt)
             self.m["q27:cached_tokens_total"] += cached
             self.agent_count(s, len(s.prompt), cached)
@@ -1561,7 +1565,7 @@ class Scheduler:
                 "agent": s.agent_id or s.agent, "begun": s.begun, "prompt_tokens": len(s.prompt), "cached": cached,
                 "h0": s.head[0] if s.head else None, "h15": s.head[15] if s.head and len(s.head) >= 16 else None,
                 "restore": s.restore_outcome, "restore_tier": s.restore_tier, "restore_pos": s.restore_match,
-                **(s.restore_est or {})}})
+                **({"chain": s.chain} if s.chain is not None else {}), **(s.restore_est or {})}})
         else:  # (after a preemption or a forced output)
             log(f"{s.rid}: resumed at {len(s.eng_ids)} tokens, {cached} restored from the prefix cache")
         if s.images:
