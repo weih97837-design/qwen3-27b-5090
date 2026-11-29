@@ -525,6 +525,15 @@ those two. `/ui/state` has `engine_time` (`recent` and `total`: `wall`, `seconds
 `decode_tokens`); `/metrics` has `q27:engine_seconds_total{kind="prefill|decode|restore|spill|media|idle|other"}` (cumulative seconds
 since the engine started).
 
+Decode during a prefill (the status page's 「引擎時間分配」 card, lines under the split): `/metrics` has
+`q27:decode_tokens_total{during_prefill="1|0"}` (tokens of the decode turns; 1 = a prefill was active), `q27:decode_seconds_total{during_prefill}`
+(wall seconds of those turns), `q27:decode_stream_seconds_total{during_prefill}` (streams in the turn x its seconds, so
+tokens / stream-seconds is one stream's speed), `q27:decode_wait_during_prefill_seconds_total` (seconds the decoding streams
+waited for their next turn while a prefill was active), and `q27:prefill_turn_seconds_total`. The page compares
+「預填期間」 with 「無預填時」 over the same window as the split: per-stream tok/s = tokens / stream-seconds, and the
+「含等待」 figure adds the waits to the denominator. The waits count the whole gap since the stream's last turn, so they include
+time spent on other streams' turns; they are not prefill time alone.
+
 ## Request trace
 
 On by default, in the default folder: Windows `%LOCALAPPDATA%\qwen3-27b-5090\trace`, the Docker image `/cache/kv/trace` (the `kvcache` volume), elsewhere `$SPILL_DIR/trace` (when `SPILL_DIR` is set) or `~/.local/state/qwen3-27b-5090/trace`. `REQUEST_TRACE=0` (or `off`, `false`, `no`, `none`, or an empty value) turns it off; `REQUEST_TRACE=<directory or file name prefix>` (or `--request-trace`) writes elsewhere. It records one JSON line per request start, request end

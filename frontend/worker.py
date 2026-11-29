@@ -101,6 +101,9 @@ RESTORE_REFUSALS = (("restore_refused_room", "spill_room_refused"), ("restore_re
 
 
 ENGINE_TIME_KINDS = ("prefill", "decode", "restore", "spill", "media", "idle", "other")
+# Decode during a prefill (Scheduler.count_decode): the labelled series, and the wait seconds (no label).
+DECODE_PREFILL_SERIES = tuple(f'q27:decode_{name}_total{{during_prefill="{p}"}}' for name in ("tokens", "seconds", "stream_seconds")
+                              for p in ("1", "0")) + ("q27:decode_wait_during_prefill_seconds_total", "q27:prefill_turn_seconds_total")
 
 
 class EngineClock:
@@ -260,6 +263,10 @@ class Seq:
         self.no_sync = False     # recompute chosen over loading: prefix_begin must not promote a spilled match itself
         self.computed = 0        # prompt tokens prefilled (not restored from the cache)
         self.prefill_s = self.decode_s = 0.0  # time in its prefill turns / decode turns (a batched turn counts for each)
+        # Decode during a prefill (count_decode; the trace's done event and docs/request-trace.md): tokens of its decode turns,
+        # those made while a prefill was active, the wall time of those turns, and the gaps it waited for its next turn then.
+        self.decode_tokens = self.decode_tokens_in_prefill = 0
+        self.decode_s_in_prefill = self.decode_wait_in_prefill_s = 0.0
         self.steps = 0           # decode steps (speculative: verify steps)
         self.drafted = self.draft_accepted = 0  # draft tokens verified, and those accepted (as llama.cpp counts them)
         # The client's X-Agent-Id / "user" (full id: "agent/session"), or the auto:<hash> of the prompt's opening
@@ -1651,6 +1658,7 @@ class Scheduler:
         dt = time.time() - t0
         s.last_run = time.time()
         s.prefill_s += dt
+        self.m["q27:prefill_turn_seconds_total"] += dt
         s.computed += fed - fed0
         if s.phase == DECODE and not s.dead:
             # The server answers a request its stop string ends with this and its own count of the steps after
@@ -1668,6 +1676,7 @@ class Scheduler:
         others = sum(1 for o in self.alive if o is not s) > 0
         has_prefill = any(o.phase == PREFILL for o in self.alive)
         turn = min(self.quantum, max(self.credit, 0.0)) if has_prefill else self.quantum
+        wait = self.decode_wait(s, t0) if has_prefill else 0.0
         step, n0 = 0.0, len(s.out)
         while not s.dead and s.phase == DECODE:  # (a forced output makes it a prefill again)
             now = time.time()
@@ -1695,6 +1704,7 @@ class Scheduler:
         dt = time.time() - t0
         s.last_run = time.time()
         s.decode_s += dt
+        self.count_decode(has_prefill, [(s, len(s.out) - n0, wait)], dt)
         if not others and self.spec:
             self.measure(1, len(s.out) - n0, dt)
         if has_prefill:
@@ -1706,8 +1716,10 @@ class Scheduler:
         t0 = time.time()
         has_prefill = any(o.phase == PREFILL for o in self.alive)
         turn = min(self.quantum, max(self.credit, 0.0)) if has_prefill else self.quantum
+        waits = [self.decode_wait(s, t0) if has_prefill else 0.0 for s in seqs]
         lanes = [None if s is self.cur else s.area for s in seqs]
         n0 = sum(len(s.out) for s in seqs)
+        n0s = [len(s.out) for s in seqs]
         while True:
             if any(s.gm is not None for s in seqs):  # (structured output: drafted, masked by the grammars, verified)
                 for z, (s, chain) in enumerate(zip(seqs, self.engine.spec_draft_lanes(lanes))):
@@ -1728,8 +1740,38 @@ class Scheduler:
         for s in seqs:
             s.last_run = time.time()
             s.decode_s += dt
+        self.count_decode(has_prefill, [(s, len(s.out) - n, w) for s, n, w in zip(seqs, n0s, waits)], dt)
         if has_prefill:
             self.credit -= dt
+
+    def decode_wait(self, s, now):
+        """Seconds since the stream's last turn ended, when a prefill is active (count_decode's wait); 0 before its first turn."""
+        return max(0.0, now - s.last_run) if s.last_run > 0 else 0.0
+
+    def count_decode(self, has_prefill, parts, dt):
+        """Decode turn counters (q27:decode_*{during_prefill}, the per-request fields the done info and the trace carry).
+        parts: (seq, tokens it emitted, its wait since its last turn when a prefill was active) for each stream in the turn;
+        dt: the turn's wall seconds. Stream-seconds are streams x dt, so tokens / stream-seconds is one stream's speed."""
+        k = "1" if has_prefill else "0"
+        self.m[f'q27:decode_seconds_total{{during_prefill="{k}"}}'] += dt
+        self.m[f'q27:decode_stream_seconds_total{{during_prefill="{k}"}}'] += dt * len(parts)
+        for s, n, wait in parts:
+            self.m[f'q27:decode_tokens_total{{during_prefill="{k}"}}'] += n
+            s.decode_tokens += n
+            if has_prefill:
+                s.decode_tokens_in_prefill += n
+                s.decode_s_in_prefill += dt
+                s.decode_wait_in_prefill_s += wait
+                self.m["q27:decode_wait_during_prefill_seconds_total"] += wait
+
+    def decode_counters(self):
+        """The cumulative decode counters the engine time block turns into rates (stats: engine_time["decode"]):
+        {"<kind>_<0|1>": value} for kind tokens / seconds / stream_seconds (1 = during a prefill), and "wait_1"."""
+        out = {f"{kind}_{p}": self.m[f'q27:decode_{name}_total{{during_prefill="{p}"}}']
+               for kind, name in (("tokens", "tokens"), ("seconds", "seconds"), ("stream_seconds", "stream_seconds"))
+               for p in ("0", "1")}
+        out["wait_1"] = self.m["q27:decode_wait_during_prefill_seconds_total"]
+        return out
 
     def count_draft(self, s, toks, drafted=7):
         """A verify step's tokens are the accepted drafts and the bonus token. The server gets the counts so far too
@@ -1871,6 +1913,8 @@ class Scheduler:
                 "preempted": s.preempted, "reusable_tokens": s.reusable, "computed_tokens": s.computed,
                 "queued": (s.begun - s.arrival) if s.begun else None, "prefill_s": s.prefill_s,
                 "decode_s": s.decode_s, "steps": s.steps, "drafted": s.drafted, "draft_accepted": s.draft_accepted,
+                "decode_tokens": s.decode_tokens, "decode_tokens_in_prefill": s.decode_tokens_in_prefill,
+                "decode_s_in_prefill": s.decode_s_in_prefill, "decode_wait_in_prefill_s": s.decode_wait_in_prefill_s,
                 "diverged_at": s.diverged_at, "agent": s.agent, "agent_id": s.agent_id, "client": s.client}
         self.client_count(s, "finish", reason=reason, out=len(s.out))
         if self.trace is not None:
@@ -1883,10 +1927,19 @@ class Scheduler:
             log(f"{s.rid}: {reason}, {len(s.out)} tokens, ttft {info['ttft']:.2f} s, {rate:.1f} tok/s"
                 + (f", preempted {s.preempted}x" if s.preempted else ""))
 
+    def engine_time(self):
+        """clock.snapshot() with the decode counters (engine_time["decode"]: the status page's per-stream speeds)."""
+        et = self.clock.snapshot()
+        if et is not None:
+            et["decode"] = self.decode_counters()
+        return et
+
     def metrics(self):
         self.last_metrics = time.time()
         st = self.engine.cache_stats()
         out = dict(self.m)
+        for k in DECODE_PREFILL_SERIES:  # (shown from the start, at 0)
+            out.setdefault(k, 0)
         out.update({"q27:num_requests_running": len(self.alive), "q27:num_requests_waiting": len(self.waiting),
                     "q27:target_seqs": self.max_seqs, "q27:engine_seqs": self.engine_seqs, "q27:decode_share": self.share,
                     'q27:admission_blocked{reason="kv"}': int(self.blocked == "kv"),
@@ -1975,7 +2028,7 @@ class Scheduler:
                 "agents": agents_block(seqs, self.__dict__.get("agent_totals", {}),
                                        getattr(getattr(self, "tiers", None), "agent_rows", None)),
                 "clients": clients_block(seqs, self.__dict__.get("client_totals", {}), now),
-                "engine_time": self.clock.snapshot(),
+                "engine_time": self.engine_time(),
                 "hits": {"requests": self.m["q27:requests_total"], "prompt_tokens": self.m["q27:prompt_tokens_total"],
                          "cached_tokens": self.m["q27:cached_tokens_total"],
                          "turn2_requests": self.m["q27:turn2_requests_total"],

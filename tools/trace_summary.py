@@ -42,6 +42,35 @@ def bucket(v):
     return max(b for b in BUCKETS if v >= b)
 
 
+def decode_prefill_stats(dones):
+    """Per-request decode speed with and without a prefill running, from the done events (decode_tokens and the
+    decode_*_in_prefill fields; traces from before them have none: None). tok/s = tokens / seconds of their decode turns;
+    "incl. wait" adds the seconds the request waited for its next turn while a prefill ran. A request is slowed when its
+    incl.-wait speed under prefill is below half its speed without one (both needed)."""
+    rows = [d for d in dones if "decode_tokens" in d]
+    if not rows:
+        return None
+    during, waited, solo, slow, judged = [], [], [], 0, 0
+    for d in rows:
+        tip, dsp = d.get("decode_tokens_in_prefill", 0), d.get("decode_s_in_prefill", 0.0) or 0.0
+        wait = d.get("decode_wait_in_prefill_s", 0.0) or 0.0
+        tok_solo, s_solo = d["decode_tokens"] - tip, (d.get("decode_s", 0.0) or 0.0) - dsp
+        if tip > 0 and dsp > 0:
+            during.append(tip / dsp)
+        if tip > 0 and dsp + wait > 0:
+            waited.append(tip / (dsp + wait))
+        if tok_solo > 0 and s_solo > 0:
+            solo.append(tok_solo / s_solo)
+        if tip > 0 and dsp + wait > 0 and tok_solo > 0 and s_solo > 0:
+            judged += 1
+            slow += tip / (dsp + wait) < 0.5 * (tok_solo / s_solo)
+
+    def stat(xs):
+        return {"n": len(xs), "median": statistics.median(xs) if xs else None, "p10": pct(xs, 0.1)}
+    return {"requests": len(rows), "during_prefill": stat(during), "incl_wait": stat(waited), "no_prefill": stat(solo),
+            "slowdown_judged": judged, "slowdown_share": slow / judged if judged else None}
+
+
 def summarize(reqs, dones=(), snaps=()):
     n = len(reqs)
     out = {"requests": n, "done": len(dones), "snaps": len(snaps)}
@@ -96,6 +125,9 @@ def summarize(reqs, dones=(), snaps=()):
             rd[k] = rd.get(k, 0) + 1
     if rd:
         out["restore_decisions"] = dict(sorted(rd.items(), key=lambda kv: (-kv[1], kv[0])))
+    dp = decode_prefill_stats(dones)
+    if dp is not None:
+        out["decode_prefill"] = dp
     out["anchors"] = anchor_stats(reqs)
     out["zero_hit"] = zero_hit.summarize(zero_hit.from_req(r) for r in reqs)  # (reqs are in time order: load() sorts them)
     return out
@@ -216,6 +248,8 @@ def render(s):
             + "  -> share of reusable tokens from other agents: " + ("-" if o is None else f"{100 * o:.1f}%"))
     if s.get("restore_decisions"):
         L.append("restore decisions (tier outcome: requests): " + "  ".join(f"{k}: {v}" for k, v in s["restore_decisions"].items()))
+    if s.get("decode_prefill"):
+        L.append(render_decode_prefill(s["decode_prefill"]))
     L.append(render_anchors(s.get("anchors")))
     if s.get("zero_hit"):
         L.append(render_zero_hit(s["zero_hit"]))
@@ -231,6 +265,21 @@ REASON_ZH = {  # one line per reason (zh-TW), the same text as the status page's
     "other": "其他：與先前請求的共同前綴不足 4096 token，且不屬於上述情況",
     "window_start": "窗口起點：窗口開始後 300 秒內的全新 agent，歷史未知，不計入 first_seen",
 }
+
+
+def render_decode_prefill(d):
+    def fmt(st):
+        if not st["n"]:
+            return "-"
+        return f"median {st['median']:.1f} / p10 {st['p10']:.1f} tok/s (n {st['n']})"
+    L = ["預填期間解碼速度（每請求的 tok/s；done 欄位 decode_tokens*，見 docs/request-trace.md）",
+         f"  decode turns while a prefill ran: {fmt(d['during_prefill'])}",
+         f"  same, incl. waiting for the next turn: {fmt(d['incl_wait'])}",
+         f"  no prefill: {fmt(d['no_prefill'])}"]
+    sh = d["slowdown_share"]
+    L.append(f"  requests with > 50% slowdown (incl. wait vs no prefill): "
+             + ("-" if sh is None else f"{100 * sh:.1f}% of {d['slowdown_judged']}"))
+    return "\n".join(L)
 
 
 def render_zero_hit(z):

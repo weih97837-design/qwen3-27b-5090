@@ -508,3 +508,20 @@ def test_req_carries_the_restore_decision(tmp_path):
     s.begin(r)
     rq = [e for e in read(files(tmp_path)[0]) if e["t"] == "req"][-1]
     assert rq["restore"] == "not_worth_loading" and rq["restore_tier"] == "ssd"
+
+
+def test_the_done_event_carries_the_decode_during_prefill_fields(tmp_path):
+    s = sched(tmp_path)
+    prompt = P + [IM + 1000 * 0 + 150000 + i for i in range(3)]
+    s.submit("r1", req(prompt))
+    r = s.by_id["r1"]
+    s.waiting.remove(r)
+    s.alive.append(r)
+    s.begin(r)
+    r.out = [31337, 31338, 31339]
+    r.decode_s, r.decode_tokens = 0.8, 2
+    r.decode_tokens_in_prefill, r.decode_s_in_prefill, r.decode_wait_in_prefill_s = 1, 0.25, 0.4
+    s.finish(r, "stop", save=False)
+    dn = [e for e in read(files(tmp_path)[0]) if e["t"] == "done"][0]
+    assert dn["decode_s"] == 0.8 and dn["decode_tokens"] == 2 and dn["decode_tokens_in_prefill"] == 1
+    assert dn["decode_s_in_prefill"] == 0.25 and dn["decode_wait_in_prefill_s"] == 0.4

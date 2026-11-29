@@ -309,6 +309,7 @@ tr.act td { background: var(--wash); }
     <div class="stack" id="et-bar" role="img" aria-label="引擎時間分配（近 60 秒）"></div>
     <div class="et-rows" id="et-rows"></div>
     <div class="sub" id="et-total" style="margin-top:10px"></div>
+    <div class="sub" id="et-pf" style="margin-top:6px"></div>
     <div class="muted" style="font-size:12px;margin-top:4px">預填與解碼是輪流使用 GPU，不是同時。</div>
   </section>
 
@@ -1205,6 +1206,19 @@ function drawEngineTime() {
   const tot = et.total, top = ET_KINDS.map(([k, name]) => [name.replace(/（.*/, ""), tot.share?.[k] || 0]).filter((x) => x[1] >= 0.005);
   $("et-total").textContent = `累計（${fmtS(tot.wall)}）：` + (top.map(([n, v]) => `${n} ${etPct(v)}`).join(" · ") || "–") +
     (w.prefill_tokens || w.decode_tokens ? ` · 近期預填 ${fmtTok(w.prefill_tokens || 0)} tok、解碼 ${fmtTok(w.decode_tokens || 0)} tok` : "");
+  drawDecodeSplit(w);
+}
+// Decode speed per stream while a prefill runs vs not (the same window as the split above; worker count_decode).
+function drawDecodeSplit(w) {
+  const d = w.decode || {}, dur = d.during || {}, solo = d.solo || {};
+  const tps = (v) => v == null ? "–" : v.toFixed(1);
+  const pct = d.ratio_pct == null ? "–" : d.ratio_pct.toFixed(0) + "%";
+  const streams = dur.streams == null ? "–" : dur.streams.toFixed(1);
+  $("et-pf").replaceChildren(
+    el("div", {}, `預填期間每條串流解碼速度 ${tps(dur.per_stream_tps)} tok/s（${streams} 條平均）`),
+    el("div", {}, `無預填時每條串流解碼速度 ${tps(solo.per_stream_tps)} tok/s`),
+    el("div", {}, `預填期間 / 平常 = ${pct}`),
+    el("div", { class: "muted" }, `預填期間含等待（串流等下一輪的時間）：${tps(dur.wait_tps)} tok/s`));
 }
 function drawAll() { drawHeader(); drawGo(); drawTiles(); drawSlots(); drawEngineTime(); drawCharts(); drawVram(); drawTiers(); drawAgents(); drawClients(); drawDeploy(); drawSessions(); }
 
