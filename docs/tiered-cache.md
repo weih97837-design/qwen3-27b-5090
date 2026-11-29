@@ -629,7 +629,7 @@ int q27_spill_set_ssd_gate(void* m, int on, int64_t min_tokens, double watermark
 看哪一個增加。
 
 **輸出**：`/metrics` 的 `q27:restore_decisions_total{tier,outcome}`、`q27:restore_not_worth_bytes_total{tier}`、`q27:restore_not_worth_load_seconds_total{tier}`、
-`q27:restore_not_worth_recompute_seconds_total{tier}`、`q27:tier_restore_refused_*`；統計快照的 `restore_decisions`（`counts`、`not_worth`；也放在 tiers 區塊內），
+`q27:restore_not_worth_recompute_seconds_total{tier}`、`q27:prefill_tps_used`、`q27:prefill_tps_raw`（gauge）、`q27:tier_restore_refused_*`；統計快照的 `restore_decisions`（`counts`、`not_worth`；也放在 tiers 區塊內），
 狀態頁分層快取面板可展開的「還原決策」小表；請求軌跡 `req` 的 `restore` 與 `restore_tier`（`docs/request-trace.md`），`tools/trace_summary.py` 會印一行彙總。
 
 ## SSD 讀取速度與估計
@@ -639,7 +639,7 @@ int q27_spill_set_ssd_gate(void* m, int on, int64_t min_tokens, double watermark
 - **`ssd_read_gbps`**（「SSD 讀取速度」）＝ 讀檔位元組數 ÷ 讀檔的純時間（GB/s，10⁹ bytes）。時間只含讀檔（`DiskRead` 的 `ns`，成功的讀取才計），不含排程器等待、也不含 GPU 複製；位元組數是 entry 的 KV＋state（與還原的 `bytes` 相同，檔頭不計）。引擎的 `spill_stats` 第 49、50 個值（`ssd_read_ns`、`ssd_read_bytes`）是累計值。
 - **`h2d_gbps`**（「GPU 複製速度」）＝ 非同步載回（`SPILL_ASYNC_PROMOTE=1`）的 host → device 複製時間（CUDA event，開始事件記在 I/O stream 上，複製完成時讀取 elapsed）÷ 位元組數。第 51、52 個值（`h2d_ns`、`h2d_bytes`）。同步的載回不計。
 - 0 表示尚未量到。兩者都是引擎的計時，不是牆鐘，所以不受排程器輪詢的延遲影響。
-- 排程器以這些累計值的差（每次至少 64 MiB 才學習，之後指數平滑 0.3）更新載入速度的估計（`frontend/worker.py` 的 `learn_speeds`）。引擎重新啟動時計數器歸零，排程器會重新設定基準。
+- 排程器以這些累計值的差（每次至少 512 MiB（小讀取不會拉低估計） 才學習，之後指數平滑 0.3）更新載入速度的估計（`frontend/worker.py` 的 `learn_speeds`）。引擎重新啟動時計數器歸零，排程器會重新設定基準。
 
 **SPILL_READ_THREADS**（預設 4，範圍 1–16）：一個還原的 chunk 檔由這麼多執行緒平行讀取（每個執行緒自己的檔案、自己的雜湊；`bad` 仍是驗證失敗的最小 chunk 索引）。`1` 與舊版行為相同。在 Linux 上讀檔前還會呼叫 `posix_fadvise(SEQUENTIAL)`。單一執行緒的讀取佇列深度只有 1，所以預設不是 1（實際最佳值請用 `tools/ssd_bench.py` 在本機量）。
 
@@ -654,6 +654,10 @@ python tools/ssd_bench.py --dir D:\kvcache [--gib 4] [--threads 1,2,4,8] [--bloc
 - 快取會讓數字偏高。Linux 上每次讀取前以 `posix_fadvise(DONTNEED)` 丟棄快取（盡力而為）；Windows 上工具無法丟棄快取，寫入後的第一次讀取可能來自快取，要公平的數字請讓 `--gib` 大於可用 RAM。
 - 數字只含檔案讀取，不含 GPU 複製，所以是還原載入速度的上限。
 - 引擎的 `ssd_read_gbps` 是 `SPILL_READ_THREADS` 與實際負載下的數字；要比較磁碟與設定，用 `ssd_bench.py` 試 `--threads` 找到最快的執行緒數，再設 `SPILL_READ_THREADS`。
+
+## 預填速度與限制範圍
+
+還原決策用的重算時間 = token 數 ÷ 預填速度。預填速度是由每個預填 chunk 的牆鐘時間實測（`measure_prefill`，平滑係數 0.2），但 `prompt_chunks` 只在每個 chunk 開始前同步 GPU，最後一個 chunk 之後（以及 `chunk`、`save_checkpoint` 裡）沒有找到同步，所以一次引擎呼叫可能在 GPU 做完前就返回，牆鐘時間偏短、實測偏高（實機看過 150,000 tok/s，這個 27B 模型在單張 RTX 5090 上實際約 5 到 20K tok/s）。因此決策用的速度限制在預設值的 0.25 到 2 倍之間（`PREFILL_TPS_CLAMP`，即 2,000 到 16,000 tok/s），未實測時用預設 8,000 tok/s。`prefill_tps` 仍是原始實測值；還原決策的記錄（`not_worth_loading` 的 `last`）同時保存 `prefill_tps`（實際使用）與 `prefill_tps_raw`（原始）。狀態頁「還原決策」顯示「預填速度 X tok/s」，原始值與使用值相差超過 20% 時加註「（實測 Y，已限制範圍）」。`/metrics` 的 `q27:prefill_tps_used`、`q27:prefill_tps_raw` 是同一組數字（raw 為 0 表示尚未實測）。限制只是防止明顯失真，根本修正應在引擎端於預填結束時同步。
 
 ## WSL2 注意事項
 

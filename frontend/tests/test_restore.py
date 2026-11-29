@@ -239,20 +239,22 @@ def test_load_versus_recompute_decision():
     m = ram_match(pos=50_000, nbytes=3 * GB)  # 3 GB / 12 GB/s = 0.25 s (+ 0.05) against 50k / 8000 = 6.25 s
     assert s.worth_loading(m)
     assert not s.worth_loading(ram_match(pos=1_000, nbytes=3 * GB))  # 1000 tokens take 0.125 s to compute
-    # the measured prefill speed counts
-    s.measure_prefill(8192, 0.5)  # 16,384 tok/s
-    assert s.prefill_tps == 16384
-    assert s.est_recompute_s(16384) == 1.0
+    s.measure_prefill(6000, 0.5)  # 12,000 tok/s (inside PREFILL_TPS_CLAMP: used as measured)
+    assert s.prefill_tps == 12000
+    assert s.est_recompute_s(12000) == 1.0
     # exactly at the margin: not worth it
-    s.restore_pinned, s.prefill_tps = False, 1000.0
+    s.restore_pinned, s.prefill_tps = False, 4000.0  # (inside PREFILL_TPS_CLAMP: used as measured)
     load = 6 * GB / worker.RESTORE_BW_RAM_PAGEABLE + worker.RESTORE_OVERHEAD_S
-    pos = int(load / worker.RESTORE_MARGIN * 1000.0)
+    pos = int(load / worker.RESTORE_MARGIN * 4000.0)
     assert not s.worth_loading(ram_match(pos=pos, nbytes=6 * GB))
     assert s.worth_loading(ram_match(pos=pos + 5, nbytes=6 * GB))
-    # an SSD entry: 4.5 GB at 2 GB/s = 2.3 s
-    assert s.worth_loading(ram_match(pos=200_000, nbytes=int(4.5 * GB), on_disk=True))  # 200 s to compute at 1000 tok/s
+    # an SSD entry: 4.5 GB at the default 3 GB/s = 1.55 s
+    assert s.worth_loading(ram_match(pos=200_000, nbytes=int(4.5 * GB), on_disk=True))  # 50 s to compute at 4000 tok/s
+    # a raw 200,000 tok/s is clamped to 16,000 (the top of PREFILL_TPS_CLAMP): 200k takes 12.5 s, but 20k takes 1.25 s
     s.prefill_tps = 200_000.0
-    assert not s.worth_loading(ram_match(pos=200_000, nbytes=int(4.5 * GB), on_disk=True))  # 1 s to compute
+    assert s.prefill_speed() == (16_000.0, 200_000.0)
+    assert s.worth_loading(ram_match(pos=200_000, nbytes=int(4.5 * GB), on_disk=True))
+    assert not s.worth_loading(ram_match(pos=20_000, nbytes=int(4.5 * GB), on_disk=True))
 
 
 def test_not_worth_loading_recomputes_and_keeps_prefix_begin_from_loading_it():
@@ -744,16 +746,16 @@ def test_running_cur_is_not_reset_for_a_restore():
 
 # ---- speeds from the engine's pure timings (learn_speeds): counters, not wall time; small deltas wait; restarts re-baseline
 
-def test_learn_speeds_waits_for_64_mib_and_restarts_rebaseline():
+def test_learn_speeds_waits_for_512_mib_and_restarts_rebaseline():
     eng = Eng(match=ram_match(), begin=1)
     s = sched(eng)
     mib = 1 << 20
     eng.counters = {"ssd_read_bytes": 32 * mib, "ssd_read_ns": int(1e6)}
     s.learn_speeds()
-    assert s.restore_bw == {}  # under 64 MiB: nothing learned yet
+    assert s.restore_bw == {}  # under 512 MiB: nothing learned yet
     eng.counters = {"ssd_read_bytes": 48 * mib, "ssd_read_ns": int(2e6)}
     s.learn_speeds()
-    assert s.restore_bw == {}  # still under 64 MiB since the baseline: the small reads keep accumulating
+    assert s.restore_bw == {}  # still under 512 MiB since the baseline: the small reads keep accumulating
     total = 48 * mib + 2 * GB
     eng.counters = {"ssd_read_bytes": total, "ssd_read_ns": int(1e9)}
     s.learn_speeds()

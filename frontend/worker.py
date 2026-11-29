@@ -73,11 +73,16 @@ RESTORE_OVERHEAD_S = 0.05  # fixed cost of a restore: thread start, slot and pag
 RESTORE_BW_RAM_PINNED, RESTORE_BW_RAM_PAGEABLE, RESTORE_BW_SSD = 40e9, 12e9, 3e9
 RESTORE_BW_CLAMP = (0.25, 4.0)  # a measurement counts within these multiples of the default (a stalled loop must not lock restores out)
 RESTORE_BW_SMOOTH = 0.3         # weight of a new measurement
-RESTORE_BW_MIN_SAMPLE = 64 << 20  # bytes a counter must have moved since the last measurement before it teaches a speed
+RESTORE_BW_MIN_SAMPLE = 512 << 20  # bytes a counter must have moved since the last measurement before it teaches a speed
 # Prompt tokens/s until a prefill chunk was measured: docs/architecture.md measures 11,295 tok/s at 19K and 5,875 tok/s at
 # 194K context; this is in between and leans toward loading.
 PREFILL_TPS_DEFAULT = 8000.0
 PREFILL_TPS_SMOOTH = 0.2        # weight of a new prefill chunk's speed
+# The speed the restore decisions use is the measured one within these multiples of the default (2,000 .. 16,000 tok/s). The
+# chunk timing can run ahead of the GPU: prompt_chunks syncs before each chunk but not after the last one (nor do chunk and
+# save_checkpoint), so a call can return before its kernels finish; a reading of 150,000 tok/s was seen for a 27B model on
+# one RTX 5090 (about 5 to 20K real). The clamp bounds that error to 0.25x .. 3x of the default; prefill_tps stays raw.
+PREFILL_TPS_CLAMP = (0.25, 2.0)
 RESTORE_POLL_S = 0.005          # the loop's wait for a message while only restores are pending
 # Restore decisions (q27:restore_decisions_total{tier,outcome}, the stats snapshot's "restore_decisions", the trace's req.restore;
 # docs/tiered-cache.md "還原決策計數"). tier: where the matched entry is ("ram" / "ssd"), "none" when there is no entry.
@@ -889,8 +894,15 @@ class Scheduler:
     def est_load_s(self, match):
         return match["bytes"] / self.bandwidth(match["on_disk"]) + RESTORE_OVERHEAD_S
 
+    def prefill_speed(self):
+        """(used, raw): the prompt tokens/s the restore decisions use (the measured one within PREFILL_TPS_CLAMP of the default;
+        the default until measured) and the raw measured value (prefill_tps, None until measured)."""
+        used = min(max(self.prefill_tps or PREFILL_TPS_DEFAULT, PREFILL_TPS_DEFAULT * PREFILL_TPS_CLAMP[0]),
+                   PREFILL_TPS_DEFAULT * PREFILL_TPS_CLAMP[1])
+        return used, self.prefill_tps
+
     def est_recompute_s(self, tokens):
-        return tokens / (self.prefill_tps or PREFILL_TPS_DEFAULT)
+        return tokens / self.prefill_speed()[0]
 
     def measure_prefill(self, tokens, dt):
         """A prefill chunk of `tokens` took dt seconds in the engine."""
@@ -993,8 +1005,9 @@ class Scheduler:
             w["bytes"] += int(m["bytes"])
             w["load_s"] += load
             w["recompute_s"] += recompute
+            used, raw = self.prefill_speed()
             w["last"] = {"tokens": m["pos"], "bytes": int(m["bytes"]), "load_s": load, "recompute_s": recompute,
-                         "bandwidth": self.bandwidth(m.get("on_disk")), "prefill_tps": self.prefill_tps or PREFILL_TPS_DEFAULT}
+                         "bandwidth": self.bandwidth(m.get("on_disk")), "prefill_tps": used, "prefill_tps_raw": raw}
             self.m[f'q27:restore_not_worth_bytes_total{{tier="{tier}"}}'] += int(m["bytes"])
             self.m[f'q27:restore_not_worth_load_seconds_total{{tier="{tier}"}}'] += load
             self.m[f'q27:restore_not_worth_recompute_seconds_total{{tier="{tier}"}}'] += recompute
@@ -1035,7 +1048,9 @@ class Scheduler:
         counts = {}
         for (tier, outcome), n in (self.restore_counts or {}).items():
             counts.setdefault(tier, {})[outcome] = n
+        used, raw = self.prefill_speed()
         return {"counts": counts, "not_worth": {t: dict(w) for t, w in (self.restore_not_worth or {}).items()},
+                "prefill_tps": used, "prefill_tps_raw": raw,
                 "outcomes": list(RESTORE_OUTCOMES), "none_outcomes": list(RESTORE_NONE_OUTCOMES)}
 
     def tiers_with_decisions(self, block):
@@ -1878,6 +1893,9 @@ class Scheduler:
                     'q27:admission_blocked{reason="speed"}': int(self.blocked == "speed"),
                     "q27:kv_free_pages": st["free_pages"], "q27:kv_checkpoint_only_pages": st["checkpoint_only_pages"],
                     "q27:prefix_cache_checkpoints": st["checkpoints"], "q27:prefix_cache_evictions_total": st["evicted"]})
+        used, raw = self.prefill_speed()  # (gauges: the speed the restore decisions use; raw 0 = not measured yet: the server's
+        out["q27:prefill_tps_used"] = used  # merge keeps the last value of a key a worker stops sending, so it is always sent)
+        out["q27:prefill_tps_raw"] = raw or 0.0
         out.update(self.client_metrics())
         et = self.clock.snapshot()
         if et:  # (cumulative engine seconds per kind; the server keeps them like any counter)

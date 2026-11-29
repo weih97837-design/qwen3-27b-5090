@@ -979,6 +979,11 @@ const RESTORE_ZH = { matched: "找到可用 entry", started: "開始背景載回
   damaged: "損毀（已丟棄）", begin_refused: "引擎拒絕（其他）", lookup_failed: "查詢失敗", restored: "載回完成", failed: "載回失敗",
   timed_out: "等待逾時", sync_restored: "同步載回（prefix_begin）", no_match: "沒有可用 entry", not_checked: "未檢查（排隊時沒看）" };
 let restoreOpen = false;
+// The prefill speed the restore decisions use (worker.py prefill_speed: clamped); the raw measurement is shown when it differs by > 20%.
+function prefillLine(used, raw) {
+  const clamped = raw != null && Math.abs(raw - used) > 0.2 * raw;
+  return `預填速度 ${fmtRate(used)} tok/s` + (clamped ? `（實測 ${fmtRate(raw)}，已限制範圍）` : raw == null ? "（尚未實測，用預設值）" : "");
+}
 function restoreTable(rd, ssdOff) {
   const counts = rd.counts || {}, n = (v) => v == null ? "–" : Number(v).toLocaleString();
   const tiers = ["ram", ...(ssdOff ? [] : ["ssd"]), "none"];
@@ -993,7 +998,8 @@ function restoreTable(rd, ssdOff) {
       : el("div", { class: "muted" }, "還沒有還原決策。"),
     ...Object.entries(rd.not_worth || {}).filter(([t]) => tiers.includes(t)).map(([t, w]) => el("div", { class: "muted", style: "margin-top:4px;overflow-wrap:anywhere" },
       `${t.toUpperCase()} 不值得載回 ${n(w.n)} 次：合計 ${fmtGiB(w.bytes)}，估計載入 ${fmtS(w.load_s)}、重算 ${fmtS(w.recompute_s)}` +
-      (w.last ? `；最近一次 ${n(w.last.tokens)} tok、${fmtGiB(w.last.bytes)}、載入 ${fmtS(w.last.load_s)} 對重算 ${fmtS(w.last.recompute_s)}（頻寬 ${(w.last.bandwidth / 1e9).toFixed(1)} GB/s）` : ""))));
+      (w.last ? `；最近一次 ${n(w.last.tokens)} tok、${fmtGiB(w.last.bytes)}、載入 ${fmtS(w.last.load_s)} 對重算 ${fmtS(w.last.recompute_s)}（頻寬 ${(w.last.bandwidth / 1e9).toFixed(1)} GB/s）` : ""))),
+    ...(rd.prefill_tps == null ? [] : [el("div", { class: "muted", style: "margin-top:4px" }, prefillLine(rd.prefill_tps, rd.prefill_tps_raw))]));
   d.open = restoreOpen;
   d.addEventListener("toggle", () => { restoreOpen = d.open; });
   return d;
