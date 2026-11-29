@@ -102,16 +102,15 @@ def test_an_unmeasured_speed_records_the_default_and_no_raw_value():
 
 
 def test_the_gauges_are_exported_with_the_used_and_the_raw_speed():
-    eng = Eng()
-    eng.cache_stats = lambda: {"free_pages": 0, "checkpoint_only_pages": 0, "checkpoints": 0, "evicted": 0}
     s = with_raw(150_000.0)
+    s.engine.cache_stats = lambda: {"free_pages": 0, "checkpoint_only_pages": 0, "checkpoints": 0, "evicted": 0}
     s.clock, s.share, s.engine_seqs, s.tiers = worker.EngineClock(), 1.0, 4, None
     s.client_metrics = lambda: {}
     m = s.metrics()
     assert m["q27:prefill_tps_used"] == 24_000.0 and m["q27:prefill_tps_raw"] == 150_000.0
     s.prefill_tps = None
     m = s.metrics()
-    assert m["q27:prefill_tps_used"] == 8_000.0 and "q27:prefill_tps_raw" not in m
+    assert m["q27:prefill_tps_used"] == 8_000.0 and m["q27:prefill_tps_raw"] == 0.0  # (0: not measured yet)
 
 
 def test_the_status_page_shows_the_used_speed_and_the_raw_one_when_clamped():
@@ -121,3 +120,26 @@ def test_the_status_page_shows_the_used_speed_and_the_raw_one_when_clamped():
     assert "（實測 ${fmtRate(raw)}，已限制範圍）" in html
     assert "（尚未實測，用預設值）" in html
     assert "rd.prefill_tps_raw" in html and "Math.abs(raw - used) > 0.2 * raw" in html
+
+
+def test_the_status_line_text_for_the_clamped_unmeasured_and_the_20_percent_cases():
+    """Runs the page's prefillLine (with its fmtRate) in node: clamped (raw > 20% off the used value), unmeasured, and exactly 20% off
+    (no note)."""
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    if shutil.which("node") is None:
+        import pytest
+        pytest.skip("node is not installed")
+    html = (HERE.parents[0] / "ui" / "index.html").read_text(encoding="utf-8")
+    fmt = re.search(r"const fmtRate = .*?;\n", html).group(0)
+    fn = re.search(r"function prefillLine\(used, raw\) \{.*?\n\}\n", html, re.S).group(0)
+    script = fmt + fn + ("for (const [u, r] of [[24000, 150000], [8000, null], [24000, 20000]])"
+                         " console.log(prefillLine(u, r));")
+    with tempfile.TemporaryDirectory() as d:  # (the script is written to a fresh directory of its own)
+        path = pathlib.Path(d) / "check.js"
+        path.write_text(script, encoding="utf-8")
+        out = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=60).stdout.splitlines()
+    assert out == ["預填速度 24.00K tok/s（實測 150.00K，已限制範圍）", "預填速度 8.00K tok/s（尚未實測，用預設值）",
+                   "預填速度 24.00K tok/s"]

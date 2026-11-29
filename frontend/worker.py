@@ -79,9 +79,9 @@ RESTORE_BW_MIN_SAMPLE = 64 << 20  # bytes a counter must have moved since the la
 PREFILL_TPS_DEFAULT = 8000.0
 PREFILL_TPS_SMOOTH = 0.2        # weight of a new prefill chunk's speed
 # The speed the restore decisions use is the measured one within these multiples of the default (2,000 .. 24,000 tok/s). The
-# chunk timing can run ahead of the GPU: prompt_chunks syncs before each chunk but not after the last one, so a call can end
-# while its kernels still run, and a reading of 150,000 tok/s was seen for a 27B model on one RTX 5090 (about 5 to 20K real).
-# Clamped, a wrong reading can only make a restore look slower than it is; prefill_tps itself stays the raw measurement.
+# chunk timing can run ahead of the GPU: prompt_chunks syncs before each chunk but not after the last one (nor do chunk and
+# save_checkpoint), so a call can return before its kernels finish; a reading of 150,000 tok/s was seen for a 27B model on
+# one RTX 5090 (about 5 to 20K real). The clamp bounds that error to 0.25x .. 3x of the default; prefill_tps stays raw.
 PREFILL_TPS_CLAMP = (0.25, 3.0)
 RESTORE_POLL_S = 0.005          # the loop's wait for a message while only restores are pending
 # Restore decisions (q27:restore_decisions_total{tier,outcome}, the stats snapshot's "restore_decisions", the trace's req.restore;
@@ -1893,10 +1893,9 @@ class Scheduler:
                     'q27:admission_blocked{reason="speed"}': int(self.blocked == "speed"),
                     "q27:kv_free_pages": st["free_pages"], "q27:kv_checkpoint_only_pages": st["checkpoint_only_pages"],
                     "q27:prefix_cache_checkpoints": st["checkpoints"], "q27:prefix_cache_evictions_total": st["evicted"]})
-        used, raw = self.prefill_speed()  # (gauges: the speed the restore decisions use, and the raw measurement once there is one)
-        out["q27:prefill_tps_used"] = used
-        if raw is not None:
-            out["q27:prefill_tps_raw"] = raw
+        used, raw = self.prefill_speed()  # (gauges: the speed the restore decisions use; raw 0 = not measured yet: the server's
+        out["q27:prefill_tps_used"] = used  # merge keeps the last value of a key a worker stops sending, so it is always sent)
+        out["q27:prefill_tps_raw"] = raw or 0.0
         out.update(self.client_metrics())
         et = self.clock.snapshot()
         if et:  # (cumulative engine seconds per kind; the server keeps them like any counter)
