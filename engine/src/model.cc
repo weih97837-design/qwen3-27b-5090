@@ -1500,6 +1500,9 @@ int Model::prefill(const int32_t* ids, int n, int budget, bool spec) {
     throw;
   }
   cap_ = nullptr;
+  // The chunk is complete when this returns: the frontend times each call to learn the prefill speed (restore decisions), and a call
+  // that returned with the GPU still busy measured only the launch (15x too fast). The next call (or a decode step) syncs anyway.
+  if (done > 0) Q27_CUDA(cudaStreamSynchronize(s_));
   return done;
 }
 
