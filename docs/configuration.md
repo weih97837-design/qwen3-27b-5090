@@ -569,6 +569,24 @@ llama.cpp's `llama-server`). It is one file with no external resources, served b
 - The browser's tabs share the conversations: a save or a delete shows in the others. When two tabs change the same
   conversation at the same time, the one that finishes later is kept as a copy ("(copy)" after the title).
 
+### 對話分頁 (the chat tab of the status page)
+
+`http://localhost:8000/ui` has two tabs under its header: 監控 (the status page) and 對話, which embeds `/chat?embed=1`
+(the same page, without its own title and Stats link). The iframe is created the first time the tab is opened and is
+kept afterwards (hidden, never reloaded), so a streaming reply, the scroll position and the typed text survive
+switching tabs. The status page keeps updating while the chat tab is shown.
+
+- What is remembered, in this browser only (`localStorage`, nothing is stored on the server): the conversations and
+  their messages, the unsent text of each conversation (saved 300 ms after the last keystroke, cleared when sent), the
+  open conversation (`q27chat.v1.current`), the model settings (`q27chat.prefs`), and the tab last open (`q27.ui.tab`).
+  A reload or a browser restart brings them back.
+- Clearing: 清除對話 (in the chat page's header, and 清除 at the right of the tab bar on /ui) asks first, then empties
+  the current conversation and its draft and stops a reply still streaming. The conversation itself stays, with its
+  settings. 清除全部記憶 (the sidebar's "Delete all", same confirm style) asks first, then removes every conversation,
+  every draft and the open-conversation key, and starts one empty conversation. Neither touches the tab last open or
+  any other site data.
+- Open it directly with `http://localhost:8000/ui#chat` (or `#monitor`). Without a hash, the tab last open is shown.
+
 It is meant for trying the server and light use. For more (accounts, several models, documents, tools, conversations
 on the server), use a full client such as Open WebUI with `http://<address>:8000/v1` as an OpenAI connection.
 
