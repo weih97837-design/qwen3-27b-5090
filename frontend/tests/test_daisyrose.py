@@ -152,7 +152,7 @@ def test_the_profile_downloads_the_pin_and_the_draft(cache, monkeypatch, capsys,
     assert (REPO, PIN) in calls["files"] and dict(calls["files"])[REPO] == PIN
     assert paths.DSPINE[0] in dict(calls["files"])
     assert calls["check"] == []  # the profile skips the engine check, as the other pinned profiles do
-    assert calls["fetched"] == ["config.json", "model-00001-of-00006.safetensors"]
+    assert sorted(calls["fetched"]) == ["config.json", "model-00001-of-00006.safetensors"]  # (4 jobs: any order)
     assert "2 files to download" in out
     assert not (repo_dir(cache) / "refs").exists()  # (the pin is a commit: no refs/ entry)
 
