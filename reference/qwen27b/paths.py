@@ -19,6 +19,11 @@ BF16 = ("Qwen/Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0")  # the o
 # The gdnfp4 weight profile as published: scripts/build-gdnfp4.sh + scripts/export_gdnfp4.py (the GDN projections in
 # NVFP4, the rest as TARGET). The serve default; scripts/download-weights.sh fetches it.
 GDNFP4 = ("juzbox/Qwen3.8-27B-NVFP4-GDN", "3e686408cf61c2b579c67ab21696c9fc94e41e25")
+# DaisyRose-27B NVFP4 (RadixArk, Apache-2.0, not gated; modelopt, hf_quant_config.json MIXED_PRECISION: FP8 and NVFP4
+# layers): 6 safetensors shards, 21.9 GB, as of 2026-11-19 (commit d7a4859). The pin is deliberate, as the other
+# profiles': a newer commit of the repository's main comes with WEIGHTS=RadixArk/DaisyRose-27B-NVFP4 (the repository
+# name, not this profile). Its base model RadixArk/DaisyRose-27B (BF16, 55.6 GB) is a different repository.
+DAISYROSE = ("RadixArk/DaisyRose-27B-NVFP4", "d7a485994f1cc0c756efb9f157a9842b2df703fc")
 
 
 # Development copy on the Linux file system (gitignored): the HF cache on /mnt/d loads at ~1.1 GB/s,
@@ -45,7 +50,7 @@ def draft_snapshot(spec: str | None = None) -> pathlib.Path:
     return snapshot(*DRAFTS[spec or os.environ.get("SPEC") or "dspine"])
 
 
-PROFILES = ("gdnfp4", "nvidia", "quasar")
+PROFILES = ("gdnfp4", "nvidia", "quasar", "daisyrose")
 # Another checkpoint of the model on the Hugging Face Hub, e.g. a fine-tune quantized like NVIDIA's (modelopt) or
 # QUASAR (compressed-tensors): "org/name" (its main branch) or "org/name@revision" (a commit, branch or tag).
 HF_REPO = re.compile(r"[\w.-]+/[\w.-]+(@[\w.-]+)?")
@@ -83,6 +88,8 @@ def downloaded_repos():
         refs = {(base / "refs" / r).read_text(encoding="utf-8").strip(): r
                 for r in ("main",) if (base / "refs" / r).is_file()}
         for snap in sorted(base.glob("snapshots/*")):
+            if (repo, snap.name) == DAISYROSE:  # (the daisyrose profile; the repository's other commits are listed)
+                continue
             if is_model(snap):
                 out[repo if refs.get(snap.name) == "main" else f"{repo}@{snap.name}"] = snap
     return out
@@ -92,7 +99,7 @@ def unreadable_repos():
     """The repositories of this model whose config.json is a link this system cannot follow (Windows, with the LX
     symlinks huggingface_hub leaves under WSL on a 9p mount of the drive: scripts/download_weights.py --fix-links)."""
     return [base.name.removeprefix("models--").replace("--", "/", 1) for base in sorted(HF_HUB.glob("models--*--*"))
-            if "qwen3.8-27b" in base.name.lower() and any(os.path.lexists(s / "config.json") and not (s / "config.json").is_file()
+            if ("qwen3.8-27b" in base.name.lower() or "daisyrose" in base.name.lower()) and any(os.path.lexists(s / "config.json") and not (s / "config.json").is_file()
                                                            for s in base.glob("snapshots/*"))]
 
 
@@ -122,6 +129,12 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
                 raise FileNotFoundError(f"{GDNFP4[0]}@{GDNFP4[1]} is not in {HF_HUB}: "
                                         "run scripts/download-weights.sh") from None
             return path
+    if weights == "daisyrose":
+        try:
+            return snapshot(*DAISYROSE)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"{DAISYROSE[0]}@{DAISYROSE[1]} is not in {HF_HUB}: "
+                                    "run scripts/download_weights.py --weights daisyrose") from None
     if weights not in ("nvidia", "quasar"):
         repo = hf_repo(weights)
         return repo_snapshot(*repo) if repo else pathlib.Path(weights)

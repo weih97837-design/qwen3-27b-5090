@@ -1,10 +1,10 @@
 """Download the checkpoints the server starts with into the Hugging Face cache, with the Python standard library only:
 the Windows package runs it before the server (no huggingface_hub, uv or symlinks), and it works on Linux as well.
 
-    python scripts/download_weights.py [--weights gdnfp4|nvidia|quasar|ORG/NAME[@REVISION]] [--no-draft] [--jobs 4]
-                                       [--also nvidia|quasar|bf16|ORG/NAME[@REVISION]]...
+    python scripts/download_weights.py [--weights gdnfp4|nvidia|quasar|daisyrose|ORG/NAME[@REVISION]] [--no-draft] [--jobs 4]
+                                       [--also nvidia|quasar|daisyrose|bf16|ORG/NAME[@REVISION]]...
 
---weights defaults to $WEIGHTS, else gdnfp4; the draft of SPEC comes too (DSpine, or DFlash2 with SPEC=dflash2) unless --no-draft or SPEC=none. --also adds
+--weights defaults to $WEIGHTS, else gdnfp4; daisyrose is RadixArk/DaisyRose-27B-NVFP4 (21.9 GB, pinned like the other profiles). The draft of SPEC comes too (DSpine, or DFlash2 with SPEC=dflash2) unless --no-draft or SPEC=none. --also adds
 more checkpoints (bf16: the BF16 original; scripts/download-weights.sh uses it for --dev, --bf16, --quasar). A profile's
 revision is pinned (reference/qwen27b/paths.py); a repository's branch or tag (default main) is resolved to its
 commit, recorded under refs/ as huggingface_hub does. Before downloading a repository, its safetensors headers (a few
@@ -45,7 +45,8 @@ from qwen27b import paths  # noqa: E402
 HF = "https://huggingface.co"
 CHUNK = 8 << 20
 RETRIES = 8  # per file, on network errors (each resumes from the .incomplete file), 5 s doubling up to 2 min apart
-PROFILE_PINS = {"gdnfp4": [paths.GDNFP4], "nvidia": [paths.TARGET], "quasar": [paths.QUASAR, paths.TARGET]}
+PROFILE_PINS = {"gdnfp4": [paths.GDNFP4], "nvidia": [paths.TARGET], "quasar": [paths.QUASAR, paths.TARGET],
+                "daisyrose": [paths.DAISYROSE]}
 # What the server reads besides the weights (frontend/tokenizer.py, launch.py); a chat template in
 # chat_template.jinja or tokenizer_config.json.
 SERVER_FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json")
@@ -215,7 +216,7 @@ def fix_links():
         sys.exit("--fix-links is for Windows, which tells the links it cannot read from those it can")
     fixed, failed = 0, []
     for base in sorted(paths.HF_HUB.glob("models--*--*")):
-        if "qwen3.8-27b" not in base.name.lower():
+        if "qwen3.8-27b" not in base.name.lower() and "daisyrose" not in base.name.lower():
             continue
         for path in base.glob("snapshots/*/**/*"):
             if getattr(os.lstat(path), "st_reparse_tag", 0) != IO_REPARSE_TAG_LX_SYMLINK:
@@ -231,13 +232,13 @@ def fix_links():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default=os.environ.get("WEIGHTS") or "gdnfp4",
-                    help="a profile (gdnfp4, nvidia, quasar) or a Hugging Face repository ORG/NAME[@REVISION]")
+                    help="a profile (gdnfp4, nvidia, quasar, daisyrose) or a Hugging Face repository ORG/NAME[@REVISION]")
     ap.add_argument("--no-draft", action="store_true", default=os.environ.get("SPEC") == "none",
                     help="without the draft of SPEC (DSpine by default; speculative decoding off: SPEC=none)")
     ap.add_argument("--no-check", action="store_true", help="download a repository without the engine's check")
     ap.add_argument("--jobs", type=int, default=4, help="files downloaded at once")
     ap.add_argument("--also", action="append", default=[], metavar="WEIGHTS",
-                    help="another checkpoint to download: nvidia, quasar, bf16 or ORG/NAME[@REVISION] (repeatable)")
+                    help="another checkpoint to download: nvidia, quasar, daisyrose, bf16 or ORG/NAME[@REVISION] (repeatable)")
     ap.add_argument("--fix-links", action="store_true", help="on Windows: the model's LX symlinks as hard links to their blobs")
     args = ap.parse_args()
 

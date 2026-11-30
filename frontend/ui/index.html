@@ -1281,7 +1281,7 @@ document.querySelectorAll("#ctl button").forEach((b) => b.addEventListener("clic
 // ---------------------------------------------------------------- start settings (launch.py)
 const L = { saved: null, running: null, form: null, weights: {}, plan: null, err: null, seq: 0, timer: null, eng: null };
 const OPTS = [
-  { key: "weights", label: "權重", note: "模型種類", names: { gdnfp4: ["gdnfp4", "GDN NVFP4, attn FP8"], nvidia: ["nvidia", "GDN / attn FP8"], quasar: ["quasar", "全部 NVFP4 (QAT)"] } },
+  { key: "weights", label: "權重", note: "模型種類", names: { gdnfp4: ["gdnfp4", "GDN NVFP4, attn FP8"], nvidia: ["nvidia", "GDN / attn FP8"], quasar: ["quasar", "全部 NVFP4 (QAT)"], daisyrose: ["DaisyRose 27B NVFP4（RadixArk）", "21.9 GB"] } },
   { key: "kv_dtype", label: "KV 快取", note: "量化", names: { nvfp4: ["NVFP4"], fp8: ["FP8"], bf16: ["BF16"] } },
   { key: "spec", label: "推測解碼", names: { dspine: ["DSpine", "預設；最多 16 列"], dflash2: ["DFlash2", "8 列；請求多時較快"], none: ["關閉"] } },
   { key: "vision", label: "視覺編碼器", note: "圖片輸入", names: { host: ["host", "固定 RAM、串流載入"], fp8: ["GPU FP8"], bf16: ["GPU BF16"], off: ["關閉", "不處理圖片"] } },
