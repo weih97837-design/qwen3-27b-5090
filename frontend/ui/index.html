@@ -265,6 +265,22 @@ tr.act td { background: var(--wash); }
   .kvt td.mono { overflow-wrap: normal; word-break: normal; color: var(--ink2); }
   .kvt td.r { white-space: normal; overflow-wrap: break-word; word-break: normal; font-weight: 600; }
 }
+/* tabs: 監控 (the cards) and 對話 (chat.html in an iframe, created on first open and kept after that) */
+.tabbar { position: sticky; top: 0; z-index: 5; display: flex; align-items: stretch; gap: 8px; background: var(--page);
+  border-bottom: 1px solid var(--border); }
+.tablist { display: flex; flex: 1; min-width: 0; }
+.tablist [role="tab"] { flex: 1; min-height: 44px; font: inherit; font-size: 14px; color: var(--ink2); background: none;
+  border: 0; border-bottom: 2px solid transparent; padding: 0 12px; cursor: pointer; }
+.tablist [role="tab"][aria-selected="true"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--ink); }
+.tablist [role="tab"]:focus-visible { outline: 2px solid var(--s1); outline-offset: -2px; }
+.tabclear { min-height: 44px; font: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 6px; padding: 0 12px; margin: 4px 0; cursor: pointer; }
+.tabclear:hover { background: var(--wash); }
+.tab-panel { display: grid; gap: 16px; }
+.tab-panel[hidden] { display: none; }
+#chat-frame { display: block; width: 100%; border: 0; background: var(--page);
+  height: calc(100vh - var(--chat-top, 0px)); height: calc(100dvh - var(--chat-top, 0px)); }
+html.chat-tab { overflow: hidden; }  /* the chat fills the rest of the viewport: one scroll container, its own */
 </style>
 </head>
 <body>
@@ -280,6 +296,14 @@ tr.act td { background: var(--wash); }
     <span class="muted" id="conn" style="margin-left:auto"></span>
     <a href="chat" style="color:var(--ink2)">Chat</a>
   </header>
+  <div class="tabbar" id="tabbar">
+    <div class="tablist" role="tablist" aria-label="頁面">
+      <button type="button" role="tab" id="tab-btn-monitor" data-tab="monitor" aria-controls="tab-monitor" aria-selected="true" tabindex="0">監控</button>
+      <button type="button" role="tab" id="tab-btn-chat" data-tab="chat" aria-controls="tab-chat" aria-selected="false" tabindex="-1">對話</button>
+    </div>
+    <button type="button" class="tabclear" id="chat-clear" hidden title="清除目前的對話">清除</button>
+  </div>
+  <div class="tab-panel" id="tab-monitor" role="tabpanel" aria-labelledby="tab-btn-monitor">
 
   <section class="card" id="launch" hidden>
     <div class="row" style="justify-content:space-between;margin-bottom:10px">
@@ -413,6 +437,10 @@ tr.act td { background: var(--wash); }
     </div>
     <div class="scroll log-wrap"><table class="log" id="log"></table></div>
   </section>
+  </div>
+  <div class="tab-panel" id="tab-chat" role="tabpanel" aria-labelledby="tab-btn-chat" hidden>
+    <iframe id="chat-frame" data-src="/chat?embed=1" title="對話"></iframe>
+  </div>
 </main>
 <div class="tip" id="tip"></div>
 <script>
@@ -1593,6 +1621,59 @@ setInterval(loadTrace, 15000);
 loadZeroHits();
 setInterval(loadZeroHits, 10000);
 try { if (localStorage.getItem("q27-launch-open")) showLaunch(true); } catch (e) { /* (no storage) */ }
+/* tab-select:begin */
+const TABS = ["monitor", "chat"], TAB_KEY = "q27.ui.tab";
+function chooseTab(hash, stored) {  // the URL hash, else the remembered tab, else the monitor; any other value is ignored
+  const h = String(hash || "").replace(/^#/, "");
+  if (TABS.includes(h)) return h;
+  return TABS.includes(stored) ? stored : "monitor";
+}
+function storedTab() { try { return localStorage.getItem(TAB_KEY); } catch (e) { return null; } }
+function rememberTab(name) { try { localStorage.setItem(TAB_KEY, name); } catch (e) { /* (no storage) */ } }
+/* tab-select:end */
+const tabBtns = [...document.querySelectorAll('[role="tab"]')];
+let shownTab = null, monitorY = 0;
+function sizeChat() {  // the chat frame is as tall as the viewport below the header and the tab bar
+  if (shownTab !== "chat") return;
+  document.documentElement.style.setProperty("--chat-top", $("chat-frame").getBoundingClientRect().top + "px");
+}
+function showTab(name) {
+  if (!TABS.includes(name)) name = "monitor";
+  if (shownTab === "monitor") monitorY = window.scrollY;
+  shownTab = name;
+  const chat = name === "chat";
+  for (const b of tabBtns) { const on = b.dataset.tab === name; b.setAttribute("aria-selected", String(on)); b.tabIndex = on ? 0 : -1; }
+  $("tab-monitor").hidden = chat;
+  $("tab-chat").hidden = !chat;
+  $("chat-clear").hidden = !chat;
+  document.documentElement.classList.toggle("chat-tab", chat);
+  if (chat) {
+    const f = $("chat-frame");
+    if (!f.getAttribute("src")) f.setAttribute("src", f.dataset.src);  // (lazy: the first time only; then kept)
+    window.scrollTo(0, 0);
+    sizeChat();
+  } else {
+    window.scrollTo(0, monitorY);
+    window.dispatchEvent(new Event("resize"));  // (the charts draw at their width again, as on a window resize)
+  }
+  history.replaceState(null, "", "#" + name);
+  rememberTab(name);
+}
+for (const b of tabBtns) b.addEventListener("click", () => showTab(b.dataset.tab));
+document.querySelector('[role="tablist"]').addEventListener("keydown", (e) => {
+  const i = tabBtns.indexOf(document.activeElement);
+  if (i < 0 || (e.key !== "ArrowRight" && e.key !== "ArrowLeft")) return;
+  e.preventDefault();
+  const j = (i + (e.key === "ArrowRight" ? 1 : tabBtns.length - 1)) % tabBtns.length;
+  tabBtns[j].focus(); showTab(tabBtns[j].dataset.tab);
+});
+window.addEventListener("hashchange", () => { const h = location.hash.replace(/^#/, ""); if (TABS.includes(h)) showTab(h); });
+window.addEventListener("resize", sizeChat);
+$("chat-clear").addEventListener("click", () => {  // the chat page clears its current conversation (it asks first)
+  const f = $("chat-frame");
+  if (f.contentWindow && f.getAttribute("src")) f.contentWindow.postMessage({ type: "clear", scope: "conversation" }, location.origin);
+});
+showTab(chooseTab(location.hash, storedTab()));
 connect();
 </script>
 </body>

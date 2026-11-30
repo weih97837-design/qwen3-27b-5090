@@ -120,6 +120,10 @@ details.think .tb { white-space: pre-wrap; font-size: 13px; overflow-wrap: anywh
 #settings .g { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 #settings label { font-size: 12px; color: var(--ink2); display: inline-flex; align-items: center; gap: 6px; }
 #settings input[type=number] { width: 90px; border: 1px solid var(--border); border-radius: 6px; background: var(--page); padding: 2px 6px; }
+/* ?embed=1 (the status page's 對話 tab): its own title and Stats link are shown there already */
+.embed header { padding: 6px 12px; }
+.embed header h1, .embed #stats { display: none; }
+#clearconv { white-space: nowrap; }
 @media (max-width: 760px) {
   .app { grid-template-columns: minmax(0, 1fr); }
   aside { position: fixed; z-index: 20; inset: 0 auto 0 0; width: 280px; transform: translateX(-100%); transition: transform .15s; box-shadow: 0 0 24px rgba(0,0,0,.25); }
@@ -151,6 +155,7 @@ details.think .tb { white-space: pre-wrap; font-size: 13px; overflow-wrap: anywh
       <h1>qwen3-27b-5090</h1>
       <span class="badge" id="state"><span class="dot"></span><span>connecting</span></span>
       <span class="sp"></span>
+      <button class="btn" id="clearconv" title="清除這個對話的所有訊息（對話本身與設定保留）">清除對話</button>
       <button class="btn" id="opts" aria-expanded="false" aria-controls="settings">Settings</button>
       <a href="/ui" id="stats">Stats</a>
     </header>
@@ -189,6 +194,7 @@ const MODEL_FALLBACK = "qwen3.8-27b";
 let model = MODEL_FALLBACK;
 // The server's root, also behind a reverse proxy that serves it under a prefix (/chat or /chat/ -> /).
 const BASE = location.pathname.replace(/chat\/?$/, "");
+const EMBED = new URLSearchParams(location.search).get("embed") === "1";  // (inside the status page's 對話 tab)
 
 // ------------------------------------------------------------ storage
 
@@ -492,6 +498,7 @@ function renderMsg(m, idx, conv) {
 }
 
 function render() {
+  syncDraft();  // (the input shows the draft of the conversation that is now current)
   const conv = cur();
   thread.textContent = "";
   if (!conv || !conv.messages.length) {
@@ -535,6 +542,7 @@ function renderConvs() {
 }
 
 function removeConv(id) {
+  dropDraft(id);
   if (busy && busy.conv.id === id) busy.ctrl.abort();
   store.convs = store.convs.filter((c) => c.id !== id);
   removeItem(CONV + id);
@@ -567,6 +575,7 @@ let attach = [];  // [{kind, name, url}]
 
 function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
 input.addEventListener("input", autosize);
+input.addEventListener("input", scheduleDraft);
 
 function renderAtt() {
   const box = $("att"); box.textContent = "";
@@ -604,12 +613,8 @@ input.addEventListener("keydown", (e) => {
 });
 $("send").onclick = () => (busy ? busy.ctrl.abort() : send());
 $("new").onclick = () => { if (!cur() || cur().messages.length) newConv(); save(cur()); render(); $("app").classList.remove("nav"); input.focus(); };
-$("clear").onclick = () => {
-  if (!confirm("Delete all conversations kept in this browser?")) return;
-  if (busy) busy.ctrl.abort();
-  for (const c of storedConvs()) removeItem(CONV + c.id);
-  store.convs = []; setCurrent(null); render();
-};
+$("clear").onclick = () => clearAll();
+$("clearconv").onclick = () => clearConversation();
 $("menu").onclick = () => $("app").classList.toggle("nav");
 $("opts").onclick = () => { const s = $("settings"); s.hidden = !s.hidden; $("opts").setAttribute("aria-expanded", String(!s.hidden)); };
 
@@ -627,7 +632,8 @@ function edit(conv, idx) {
   if (busy) return;
   const m = conv.messages[idx];
   input.value = m.content || "";
-  attach = (m.media || []).filter((a) => a.url).map((a) => Object.assign({}, a));
+  scheduleDraft();
+  attach =(m.media || []).filter((a) => a.url).map((a) => Object.assign({}, a));
   conv.messages.splice(idx);
   save(conv); render(); renderAtt(); autosize(); input.focus();
 }
@@ -639,10 +645,66 @@ function send() {
   const conv = cur() || newConv();
   conv.messages.push({ role: "user", content: text, media: attach });
   if (conv.title === "New chat") conv.title = (text.trim() || attach.map((a) => a.name).join(", ")).replace(/\s+/g, " ").slice(0, 60);
+  dropDraft(draftId);  // (sent: its draft goes, and a save still waiting must not write it back)
   input.value = ""; attach = []; renderAtt(); autosize();
   if (!conv.rev) save(conv);  // (a new one: stored now, so that other tabs can see and delete it)
   run(conv);
 }
+
+/* memory:begin */
+// ------------------------------------------------------------ drafts and clearing
+
+// The unsent text of each conversation has a key of its own (DRAFT + id; "none": no conversation yet). It is saved
+// 300 ms after the last keystroke, when the conversation changes and when the page is left, so a reload keeps it.
+const DRAFT = KEY + ".d.";
+let draftId, draftTimer = null;  // draftId: the conversation whose draft the input shows
+const draftKey = (id) => DRAFT + (id || "none");
+function keysWith(prefix) { try { return Object.keys(localStorage).filter((k) => k.startsWith(prefix)); } catch (e) { return []; } }
+function storeDraft(id, text) { if (text) setItem(draftKey(id), JSON.stringify(text)); else removeItem(draftKey(id)); }
+function scheduleDraft() { clearTimeout(draftTimer); draftTimer = setTimeout(flushDraft, 300); }
+function flushDraft() {
+  if (draftTimer == null) return;
+  clearTimeout(draftTimer); draftTimer = null;
+  if (draftId == null || store.convs.some((c) => c.id === draftId)) storeDraft(draftId, input.value);  // (deleted meanwhile: none)
+}
+function dropDraft(id) {  // a sent, deleted or cleared conversation: its draft goes, and so does a save still waiting
+  if (draftTimer != null && draftId === id) { clearTimeout(draftTimer); draftTimer = null; }
+  removeItem(draftKey(id));
+}
+function syncDraft() {  // the input follows the current conversation (called by render)
+  if (draftId === store.current) return;
+  flushDraft();
+  draftId = store.current;
+  const d = load(draftKey(draftId), "");
+  input.value = typeof d === "string" ? d : "";
+  autosize();
+}
+
+// Both clear actions ask first. A reply still streaming is stopped before anything is written, so that it cannot
+// come back into a cleared conversation.
+function clearConversation() {  // the current conversation: its messages and draft; the entry, its settings and the others stay
+  const conv = cur();
+  if (!confirm("清除這個對話的所有訊息？")) return false;
+  if (busy && conv && busy.conv === conv) { busy.ctrl.abort(); busy = null; }
+  if (conv) { conv.messages = []; conv.title = "New chat"; conv.updated = Date.now(); save(conv); }
+  attach = []; dropDraft(conv ? conv.id : null); input.value = "";
+  render(); renderAtt(); autosize(); ctxHint();
+  return true;
+}
+function clearAll() {  // every conversation, every draft and the last-conversation key; then one empty conversation
+  if (!confirm("清除所有對話與草稿？此瀏覽器上的對話將無法復原")) return false;
+  if (busy) { busy.ctrl.abort(); busy = null; }
+  for (const k of keysWith(CONV)) removeItem(k);  // (also the entries this page could not read)
+  for (const k of keysWith(DRAFT)) removeItem(k);
+  removeItem(CURRENT);
+  if (draftTimer != null) { clearTimeout(draftTimer); draftTimer = null; }
+  store.convs = []; store.current = null;
+  newConv(); save(cur());
+  attach = []; input.value = ""; draftId = store.current;
+  render(); renderAtt(); autosize(); ctxHint();
+  return true;
+}
+/* memory:end */
 
 // ------------------------------------------------------------ the request
 
@@ -769,6 +831,15 @@ function ctxHint() {
 }
 
 $("stats").href = BASE + "ui";
+if (EMBED) {
+  document.documentElement.classList.add("embed");
+  // From the status page (same origin): the 清除 button of its tab bar. The same code as this page's own button.
+  window.addEventListener("message", (e) => {
+    if (e.origin !== location.origin || !e.data || e.data.type !== "clear" || e.data.scope !== "conversation") return;
+    clearConversation();
+  });
+}
+window.addEventListener("pagehide", flushDraft);
 render(); toBottom(); renderAtt(); autosize(); models(); poll();
 setInterval(poll, 5000);
 window.addEventListener("storage", (e) => { if (e.key === null || e.key.startsWith(CONV)) sync(); });
