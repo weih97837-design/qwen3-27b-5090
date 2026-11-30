@@ -285,7 +285,7 @@ to change it. The most useful ones:
 | `MAX_SEQS` | 8 | Requests that can run at once (1–8, the engine's maximum); how many actually run is decided while running, from the free KV cache (`target_seqs` in /ui sets fewer). 7 parking areas of about 190 MiB, lent to the KV cache while unused |
 | `KV_POOL_TOKENS` | 0 | KV pool in tokens: 0 is the maximum, what the VRAM budget leaves (an estimated 600K+ tokens on an RTX 5090 with `MAX_SEQS=8`, not measured; the stats page shows the pool the engine got). A number fixes it (e.g. 524288) |
 | `KV_DTYPE` | `nvfp4` | `nvfp4`, `fp8` or `bf16` |
-| `WEIGHTS` | `gdnfp4` | `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, another checkpoint of the model on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |
+| `WEIGHTS` | `gdnfp4` | `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, `daisyrose` (RadixArk's DaisyRose-27B NVFP4, 21.9 GB, pinned), another checkpoint of the model on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |
 | `SPEC` | `dspine` | `dspine`, `dflash2` or `none` |
 | `VISION` | `host` | `host`, `fp8`, `bf16` (vision tower placement) or `off` |
 
@@ -293,6 +293,10 @@ to change it. The most useful ones:
 only; [Using it from other machines](docs/configuration.md#using-it-from-other-machines) says how to open it to your network.
 
 ### Other checkpoints
+
+`daisyrose` is [RadixArk/DaisyRose-27B-NVFP4](https://huggingface.co/RadixArk/DaisyRose-27B-NVFP4) (21.9 GB, Apache-2.0),
+pinned to the commit of 2026-11-19 like the other profiles; `python3 scripts/download_weights.py --weights daisyrose`
+(`HF_HOME=hf` for the compose services) fetches it (its BF16 base model, RadixArk/DaisyRose-27B, is a different repository).
 
 Fine-tunes of Qwen3.8-27B published in NVFP4 load as well, when they are quantized like NVIDIA's checkpoint
 (modelopt), QUASAR (compressed-tensors) with 4-bit activations, or unsloth's and Red Hat's mixed-precision

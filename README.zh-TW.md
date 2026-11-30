@@ -44,7 +44,7 @@
 
 **磁碟**
 
-- 權重約 23 GB（預設的 gdnfp4 權重約 19.5 GB，加上草稿模型約 3.5–4.1 GB）。見 [README.md](README.md) 與 [docs/deploy-cli.md](docs/deploy-cli.md)。
+- 權重約 23 GB（預設的 gdnfp4 權重約 19.5 GB，加上草稿模型約 3.5–4.1 GB）。也可用 `WEIGHTS=daisyrose` 下載 RadixArk/DaisyRose-27B-NVFP4（約 21.9 GB）。見 [README.md](README.md) 與 [docs/deploy-cli.md](docs/deploy-cli.md)。
 - SSD 快取**預設開啟**，最多再用 300 GiB（`SPILL_SSD_GIB=300`），並保留 10 GiB 以上的可用空間（`SPILL_SSD_MIN_FREE_GIB`）；資料夾在 `%LOCALAPPDATA%\qwen3-27b-5090\kvcache`。設成 `0` 關閉 SSD 層（不佔磁碟；代價：引擎重新啟動後 RAM／VRAM 快取是冷的，沒有東西留下來）。`settings.ini` 裡明確設過的值（包含 `SPILL_SSD_GIB=0` 或 `100`）照舊有效。
 - [docs/deploy-windows.md](docs/deploy-windows.md) 估計 Windows 上約需 350 GB 可用空間（文件自己標示為由預設值推算；權重約 23 GB 加 SSD 層上限 300 GiB）。不想佔這麼多，把 `SPILL_SSD_GIB` 調小，或設成 `0` 關閉 SSD 層。
 - Windows 程式包約 35 MB（不含權重）。把它解壓到有寫入權限、路徑只有 ASCII 的資料夾（不要放 `Program Files`）。

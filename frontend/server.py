@@ -1822,7 +1822,8 @@ def main():
     ap.add_argument("--spec", default=default_spec(), choices=["dspine", "dflash2", "none"])
     ap.add_argument("--weights", default=env("WEIGHTS", "gdnfp4"),
                     help="gdnfp4: GDN projections in NVFP4, attention FP8 (Phase Q, scripts/build-gdnfp4.sh); nvidia: "
-                         "FP8 GDN / attention projections; quasar: every linear in NVFP4; or a model directory")
+                         "FP8 GDN / attention projections; quasar: every linear in NVFP4; daisyrose: RadixArk's "
+                         "DaisyRose-27B-NVFP4 (scripts/download_weights.py --weights daisyrose); or a model directory")
     ap.add_argument("--max-seqs", type=int, default=int(env("MAX_SEQS", 8)),
                     help="requests the engine can run at once (1..8); fewer run while the KV pool is short")
     ap.add_argument("--min-seq-tps", type=float, default=float(env("MIN_SEQ_TPS", 0)),
