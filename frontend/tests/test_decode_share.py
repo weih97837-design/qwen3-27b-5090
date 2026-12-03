@@ -89,9 +89,10 @@ def test_the_status_page_has_the_control():
     assert 'id: "decode-share"' in html and "decode_share: v" in html
 
 
-def test_default_is_1_5():
-    """v0.6.2.5: 1.5 (decoding held 80-100 tok/s during a long prefill on the 5090; 0.5 fell to 2-10)."""
+def test_default_is_3():
+    """v0.6.2.5: 1.5 (decoding held 80-100 tok/s during a long prefill on the 5090; 0.5 fell to 2-10). Now 3: with several agents
+    prefilling 100K+ prompts it held 120+ tok/s while the prefill ran at about 4,000 tok/s."""
     import worker
-    assert worker.Scheduler.share == 1.5
+    assert worker.Scheduler.share == 3.0
     src = (pathlib.Path(__file__).resolve().parents[1] / "server.py").read_text(encoding="utf-8")
-    assert 'env("DECODE_SHARE", 1.5)' in src
+    assert 'env("DECODE_SHARE", 3)' in src
